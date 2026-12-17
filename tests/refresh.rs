@@ -607,3 +607,48 @@ fn deleted_remote_branch_disappears() {
         eprintln!("{how}: ok");
     }
 }
+
+#[test]
+fn graph_path_filter() {
+    let fx = common::Fixture::new();
+    let cfg = Config {
+        poll: false,
+        watch: false,
+        filter: vec!["src/lib.rs".into()],
+        ..Config::default()
+    };
+    let (h, rx) = spawn(&fx, cfg);
+    let s = wait_for(&rx, Duration::from_secs(10), |s| {
+        s.statuses_loaded && !s.graph.rows.is_empty()
+    });
+    let g = &s.graph;
+    assert_eq!(g.filter, ["src/lib.rs"]);
+    // Only the commits that changed it; the merge that brought them into main adds nothing.
+    let subjects: Vec<&str> = g.commits.iter().map(|c| c.subject.as_str()).collect();
+    assert_eq!(subjects, ["lib: helpers", "add lib"]);
+    // Parents rewritten to commits in the graph: lanes connect.
+    assert_eq!(g.commits[0].parents, [g.commits[1].id.clone()]);
+    assert!(g.commits[1].parents.is_empty());
+    // main didn't change it: labelled on the newest commit that did.
+    let main = find(&s, "main");
+    assert_eq!(g.shown_head.get(&main.path), Some(&g.commits[0].id));
+    assert_eq!(g.head_of(&main), Some(g.commits[0].id.as_str()));
+    // Uncommitted rows only for changes under the filter: feat-auth touched src/lib.rs,
+    // fix-parser only src/parser.rs.
+    let uncommitted: Vec<&str> = g
+        .rows
+        .iter()
+        .filter_map(|r| match r.kind {
+            canopy::graph::RowKind::Uncommitted(wi) => Some(s.worktrees[wi].name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(uncommitted, ["feat-auth"]);
+    // The worktree list itself is unfiltered.
+    assert!(find(&s, "fix-parser").is_dirty());
+
+    h.request(watch::Request::Filter(Vec::new()));
+    let s = wait_for(&rx, Duration::from_secs(5), |s| s.graph.filter.is_empty());
+    assert!(s.graph.commits.len() > 10);
+    assert!(s.graph.shown_head.is_empty());
+}

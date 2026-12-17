@@ -1096,6 +1096,16 @@ fn draw_graph(f: &mut Frame, app: &mut App, area: Rect) {
     if let Some(b) = &app.snap.base {
         title.push(Span::styled(format!("· base {b} "), Style::new().fg(C_DIM)));
     }
+    // The filter asked for; "…" until a graph with it arrives.
+    let wanted = app.repos.get(app.active).map(|r| r.filter.clone()).unwrap_or_default();
+    if !wanted.is_empty() {
+        let pending = if app.snap.graph.filter == wanted { "" } else { " …" };
+        title.push(Span::styled(
+            format!("· only {}{pending} ", wanted.join(" ")),
+            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+        ));
+        title.push(Span::styled("F: all ", Style::new().fg(C_DIM)));
+    }
     let block = panel(Line::from(title), focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -1982,6 +1992,19 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         f.render_widget(Paragraph::new(copy_hints(app)), hints);
         return;
     }
+    if let Some(input) = &app.filter_input {
+        let line = Line::from(vec![
+            Span::styled(" graph of: ", Style::new().fg(Color::Cyan)),
+            Span::raw(input.clone()),
+            Span::styled("█", Style::new().fg(Color::Cyan)),
+            Span::styled(
+                "   paths from the repo root, space-separated; Enter applies (empty: all), Esc cancels",
+                Style::new().fg(C_DIM),
+            ),
+        ]);
+        f.render_widget(Paragraph::new(line), hints);
+        return;
+    }
     if app.shell_focus {
         let label = app.shell.as_ref().map_or("shell", |s| s.label.as_str());
         let mut spans = vec![Span::raw(" "), key("Ctrl-]"), text(" back to canopy  ")];
@@ -2111,6 +2134,8 @@ const HELP: &[(&str, &str)] = &[
     ("t", "git TUI in the worktree (lazygit, gitui, tig)"),
     ("b", "diff vs base: all changes since the fork"),
     ("o  dbl-click ⚠", "overlaps: both sides' changes to shared files"),
+    ("/", "graph of some paths only (empty: everything)"),
+    ("F", "graph of the file under the cursor (elsewhere: all)"),
     (
         "Backspace",
         "clean up: choose checkout, workspace, branch, remote branch",
@@ -2134,6 +2159,7 @@ const HELP: &[(&str, &str)] = &[
     ("n p  ] [", "next / previous file"),
     ("PgUp PgDn  Space", "scroll diff"),
     ("← →  h l", "scroll sideways"),
+    ("F", "graph of this file"),
     ("r", "reload"),
     ("q", "back"),
 ];

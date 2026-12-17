@@ -58,7 +58,7 @@ fn reads_fixture_state() {
     assert!(rs.iter().any(|r| r.name == "origin/main"));
 
     let detached_head = by("detached").head.clone().unwrap();
-    let commits = log::load(&fx.repo(), 1000, std::slice::from_ref(&detached_head)).unwrap();
+    let commits = log::load(&fx.repo(), 1000, std::slice::from_ref(&detached_head), &[]).unwrap();
     assert!(commits.iter().any(|c| c.id == detached_head));
     assert!(
         commits

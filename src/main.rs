@@ -35,6 +35,9 @@ OPTIONS:
                             60); watched worktrees are re-checked every 10 minutes regardless
         --no-poll           never poll; update only on file events and manual refresh (r)
         --base <BRANCH>     branch to compare worktrees against (default: main/master/...)
+    -p, --path <PATHSPEC>   start with the graph limited to commits that changed PATHSPEC (a file,
+                            a directory, or git pathspec magic; relative to the current directory;
+                            repeatable). Only a starting view: / changes it, F shows everything
         --layout <MODE>     stacked (graph above worktrees, default) or side (side by side)
         --no-watch          disable filesystem notifications, poll only
         --no-herdr          don't show herdr agent activity
@@ -56,7 +59,7 @@ OPTIONS:
     -V, --version           print version
 
 KEYS:
-    ↑↓/jk move · Space expand · Enter full diff · b diff vs base · o overlaps · t git TUI · s shell · y copy · ? help
+    ↑↓/jk move · Space expand · Enter full diff · b diff vs base · o overlaps · / F graph of paths · t git TUI · s shell · y copy · ? help
 ";
 
 struct Args {
@@ -125,6 +128,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 cfg.interval = Duration::from_secs_f64(secs);
             }
             "--base" => cfg.base = Some(value("--base")?),
+            "-p" | "--path" => cfg.filter.push(value("--path")?),
             "--no-watch" => cfg.watch = false,
             "--no-poll" => cfg.poll = false,
             "--no-herdr" => {
@@ -166,6 +170,10 @@ fn parse_args() -> Result<Option<Args>, String> {
     if serve && herdr_repos {
         return Err("serve doesn't take --herdr-repos (yet)".to_string());
     }
+    if serve && !cfg.filter.is_empty() {
+        return Err("serve doesn't take --path".to_string());
+    }
+    cfg.filter = cfg.filter.iter().map(|p| repo_pathspec(p)).collect();
     if herdr_repos && !herdr {
         return Err("--herdr-repos needs herdr (drop --no-herdr)".to_string());
     }
@@ -182,6 +190,46 @@ fn parse_args() -> Result<Option<Args>, String> {
         nerd_font,
         remote_cmd,
     }))
+}
+
+/// A `--path` as a pathspec relative to the repository root: joined to the current directory's
+/// place in its worktree (`git rev-parse --show-prefix`) and normalized. Pathspec magic
+/// (`:(glob)…`, `:!x`) and anything outside a worktree pass through unchanged.
+fn repo_pathspec(p: &str) -> String {
+    if p.starts_with(':') {
+        return p.to_string();
+    }
+    let ask = |arg: &str| {
+        let cwd = std::env::current_dir().ok()?;
+        let out = canopy::git::run(&cwd, &["rev-parse", arg]).ok()?;
+        Some(String::from_utf8_lossy(&out).trim().to_string())
+    };
+    let joined = if Path::new(p).is_absolute() {
+        // Absolute: relative to the worktree it is in, when that is the current one.
+        let top = ask("--show-toplevel").map(PathBuf::from);
+        let abs = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+        match top.as_deref().and_then(|t| abs.strip_prefix(t).ok()) {
+            Some(rel) => rel.to_string_lossy().into_owned(),
+            None => return p.to_string(),
+        }
+    } else {
+        format!("{}{p}", ask("--show-prefix").unwrap_or_default())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for c in joined.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    if parts.is_empty() {
+        ".".to_string()
+    } else {
+        parts.join("/")
+    }
 }
 
 /// `HOST:PATH` as (host, path), like scp: a colon before any slash, and not a local directory.

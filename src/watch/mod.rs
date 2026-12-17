@@ -101,6 +101,8 @@ pub struct Config {
     pub page: usize,
     /// Consult this machine's herdr when cleaning up (its workspaces, busy agents).
     pub herdr: bool,
+    /// Pathspecs the graph starts limited to (see [`Request::Filter`]).
+    pub filter: Vec<String>,
 }
 
 impl Default for Config {
@@ -112,6 +114,7 @@ impl Default for Config {
             base: None,
             page: GRAPH_PAGE,
             herdr: true,
+            filter: Vec::new(),
         }
     }
 }
@@ -125,6 +128,9 @@ pub enum Request {
     /// events, which this machine's watches never see on a shared filesystem. Handled like this
     /// worker's own events, except that any worktree counts, watched here or not.
     Touched(Vec<PathBuf>),
+    /// Limit the graph to commits that changed these pathspecs (relative to the repository
+    /// root); empty shows everything again. Worktree list, statuses etc. are unaffected.
+    Filter(Vec<String>),
 }
 
 enum Msg {
@@ -363,7 +369,11 @@ struct Worker {
 
     limit: usize,
     commits: Arc<Vec<Commit>>,
-    commits_key: Option<(u64, usize)>,
+    commits_key: Option<(u64, usize, Vec<String>)>,
+    /// Graph path filter ([`Request::Filter`]).
+    filter: Vec<String>,
+    /// With a filter: the newest commit that changed the filtered paths, per worktree HEAD.
+    nearest_cache: HashMap<String, Option<String>>,
     graph: Arc<Graph>,
     graph_key: Option<u64>,
 
@@ -374,6 +384,7 @@ struct Worker {
 impl Worker {
     fn new(paths: RepoPaths, cfg: Config, emit: Box<dyn Fn(Arc<Snapshot>) + Send>) -> Self {
         let limit = cfg.page.max(1);
+        let filter = cfg.filter.clone();
         let refs_due = Instant::now() + cfg.interval;
         Worker {
             paths,
@@ -403,6 +414,8 @@ impl Worker {
             limit,
             commits: Arc::default(),
             commits_key: None,
+            filter,
+            nearest_cache: HashMap::new(),
             graph: Arc::default(),
             graph_key: None,
             statuses_loaded: false,
@@ -584,7 +597,16 @@ impl Worker {
                     self.list_worktrees();
                     self.sync_tree_watches();
                 }
-                Ok(Msg::Req(Request::LoadMore)) if self.forward.is_some() => {}
+                Ok(Msg::Req(Request::LoadMore | Request::Filter(_))) if self.forward.is_some() => {}
+                Ok(Msg::Req(Request::Filter(filter))) => {
+                    if filter != self.filter {
+                        self.filter = filter;
+                        self.limit = self.cfg.page.max(1);
+                        self.nearest_cache.clear();
+                        self.refresh_graph();
+                        self.publish();
+                    }
+                }
                 Ok(Msg::Req(Request::Refresh)) => self.full_refresh(),
                 Ok(Msg::Req(Request::LoadMore)) => {
                     if self.commits.len() >= self.limit {
@@ -987,15 +1009,15 @@ impl Worker {
     /// Reload the log if refs or the limit changed, and re-layout if anything it depends on
     /// (commits, refs, worktree HEADs or dirtiness) changed.
     fn refresh_graph(&mut self) {
-        let key = (self.fingerprint, self.limit);
-        if self.commits_key != Some(key) {
+        let key = (self.fingerprint, self.limit, self.filter.clone());
+        if self.commits_key.as_ref() != Some(&key) {
             let mut heads: Vec<String> = self.worktrees.iter().filter_map(|w| w.head.clone()).collect();
             heads.sort();
             heads.dedup();
-            match git::log::load(self.repo_dir(), self.limit, &heads) {
+            match git::log::load(self.repo_dir(), self.limit, &heads, &self.filter) {
                 Ok(c) => {
                     self.commits = Arc::new(c);
-                    self.commits_key = Some(key);
+                    self.commits_key = Some(key.clone());
                 }
                 Err(e) => {
                     // An empty repository has nothing to log; anything else is worth showing.
@@ -1012,18 +1034,59 @@ impl Worker {
         for w in &self.worktrees {
             (&w.path, &w.name, &w.head, w.is_dirty()).hash(&mut h);
         }
+        let shown = self.filtered_worktrees();
+        for w in &shown {
+            (&w.head, w.is_dirty()).hash(&mut h);
+        }
         let gk = h.finish();
         if self.graph_key != Some(gk) {
             let more = self.commits.len() >= self.limit;
-            self.graph = Arc::new(Graph::build(
-                &self.commits,
-                &self.refs,
-                &self.worktrees,
-                self.base.as_deref(),
-                more,
-            ));
+            let mut g = Graph::build(&self.commits, &self.refs, &shown, self.base.as_deref(), more);
+            g.filter = self.filter.clone();
+            g.shown_head = self
+                .worktrees
+                .iter()
+                .zip(&shown)
+                .filter(|(w, s)| w.head != s.head)
+                .filter_map(|(w, s)| Some((w.path.clone(), s.head.clone()?)))
+                .collect();
+            self.graph = Arc::new(g);
             self.graph_key = Some(gk);
         }
+    }
+
+    /// The worktrees as the filtered graph sees them: a HEAD that didn't change the filtered
+    /// paths moves to the newest ancestor that did (`None` when there is none), and a worktree
+    /// is dirty only with changes under them. Without a filter, the worktrees as they are.
+    fn filtered_worktrees(&mut self) -> Vec<WorktreeView> {
+        let mut shown = self.worktrees.clone();
+        if self.filter.is_empty() {
+            return shown;
+        }
+        let in_graph: HashSet<&str> = self.commits.iter().map(|c| c.id.as_str()).collect();
+        let dir = self.paths.common_dir.clone();
+        for w in &mut shown {
+            if let Some(head) = w.head.clone()
+                && !in_graph.contains(head.as_str())
+            {
+                let filter = &self.filter;
+                let nearest = self
+                    .nearest_cache
+                    .entry(head.clone())
+                    .or_insert_with(|| git::log::nearest(&dir, &head, filter).ok().flatten());
+                w.head = nearest.clone().filter(|n| in_graph.contains(n.as_str()));
+            }
+            if let Some(st) = &w.status {
+                let truncated = st.paths.len() >= git::status::MAX_PATHS;
+                if !truncated && !st.paths.iter().any(|p| crate::model::in_filter(p, &self.filter)) {
+                    w.status = Some(git::status::Status::default());
+                }
+            }
+        }
+        if self.nearest_cache.len() > 4096 {
+            self.nearest_cache.clear();
+        }
+        shown
     }
 
     /// Recompute what each worktree changed since it forked from the base branch, and which

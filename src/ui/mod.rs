@@ -294,6 +294,8 @@ pub struct App {
     pub notice: Option<String>,
     /// `y` was pressed: the next key picks what to copy.
     pub copy_pending: bool,
+    /// The `/` prompt's text while it is open (pathspecs for the graph filter).
+    pub filter_input: Option<String>,
     /// The cleanup popup: what can be deleted, waiting for the user to choose and confirm.
     pub confirm: Option<Confirm>,
     /// Where a worktree removal is (one at a time).
@@ -351,6 +353,9 @@ pub struct Repo {
     graph: Panel,
     /// Graph row count when "load more" was last requested, to ask only once per page.
     more_requested_at: usize,
+    /// Pathspecs its graph is limited to (`/`, `F`, `--path`); its worker is asked again until
+    /// a graph with them arrives (a remote serve that reconnected starts without one).
+    pub filter: Vec<String>,
     /// Added because a herdr agent or workspace is in it (`--herdr-repos`), not from the
     /// command line: removed again once none has been for [`HERDR_REPO_GRACE`].
     pub from_herdr: bool,
@@ -572,6 +577,7 @@ impl App {
             shell_focus: false,
             notice: None,
             copy_pending: false,
+            filter_input: None,
             confirm: None,
             cleaning: Cleaning::Idle,
             clipboard: crate::clipboard::methods(),
@@ -733,6 +739,7 @@ impl App {
             agents: Vec::new(),
             graph: Panel::default(),
             more_requested_at: 0,
+            filter: self.cfg.filter.clone(),
             from_herdr,
             unseen_since: None,
         });
@@ -777,6 +784,7 @@ impl App {
                 agents: Vec::new(),
                 graph: Panel::default(),
                 more_requested_at: 0,
+                filter: self.cfg.filter.clone(),
                 from_herdr: false,
                 unseen_since: None,
             });
@@ -1036,6 +1044,7 @@ impl App {
             agents: Vec::new(),
             graph: Panel::default(),
             more_requested_at: 0,
+            filter: self.cfg.filter.clone(),
             from_herdr: m.from_herdr,
             unseen_since: m.unseen_since,
         });
@@ -1191,6 +1200,7 @@ impl App {
                         agents: Vec::new(),
                         graph: Panel::default(),
                         more_requested_at: 0,
+                        filter: self.cfg.filter.clone(),
                         from_herdr: true,
                         unseen_since: None,
                     });
@@ -2025,6 +2035,14 @@ impl App {
                 }
                 if self.confirm.is_some() {
                     self.on_confirm_key(k);
+                } else if self.filter_input.is_some() {
+                    self.on_filter_key(k);
+                } else if self.diff.is_some() && !self.help && k.code == KeyCode::Char('F') {
+                    // From the diff view: the graph of the selected file.
+                    if let Some(file) = self.copy_ctx().file {
+                        self.diff = None;
+                        self.set_filter(vec![file]);
+                    }
                 } else if std::mem::take(&mut self.copy_pending) {
                     self.on_copy_key(k);
                 } else if self.starts_copy(k) {
@@ -2082,6 +2100,9 @@ impl App {
         if r == self.active {
             self.on_snapshot(s, ids);
         } else if let Some(repo) = self.repos.get_mut(r) {
+            if s.graph.filter != repo.filter {
+                repo.worker.request(Request::Filter(repo.filter.clone()));
+            }
             repo.snap = s;
             self.map_agents();
             self.decide_fold(r);
@@ -2096,7 +2117,11 @@ impl App {
         let first_graph = self.snap.graph.rows.is_empty();
         let graph_changed = !Arc::ptr_eq(&self.snap.graph, &snap.graph);
         let others_before = self.overlap_side_stamps();
-        self.repos[self.active].snap = snap.clone();
+        let repo = &mut self.repos[self.active];
+        if snap.graph.filter != repo.filter {
+            repo.worker.request(Request::Filter(repo.filter.clone()));
+        }
+        repo.snap = snap.clone();
         self.snap = snap;
         let others_changed = others_before != self.overlap_side_stamps();
         self.map_agents();
@@ -2314,7 +2339,7 @@ impl App {
             RowKind::Uncommitted(wi) => Some(wi),
             RowKind::Commit(ci) => {
                 let id = &g.commits[ci].id;
-                let here = |wi: &usize| self.snap.worktrees[*wi].head.as_ref() == Some(id);
+                let here = |wi: &usize| g.head_of(&self.snap.worktrees[*wi]) == Some(id.as_str());
                 let mut candidates = (0..self.snap.worktrees.len()).filter(here);
                 let first = candidates.clone().next();
                 candidates.find(|&wi| self.agent_activity(wi).is_some()).or(first)
@@ -2401,6 +2426,18 @@ impl App {
                 }
             }
             KeyCode::Char('t') => self.open_git_tui(),
+            KeyCode::Char('/') => {
+                self.filter_input = Some(
+                    self.repos
+                        .get(self.active)
+                        .map_or(String::new(), |r| r.filter.join(" ")),
+                )
+            }
+            // The graph of the file under the cursor; elsewhere, the whole graph again.
+            KeyCode::Char('F') => match self.copy_ctx().file {
+                Some(file) => self.set_filter(vec![file]),
+                None => self.set_filter(Vec::new()),
+            },
             KeyCode::Backspace => self.start_cleanup(),
             KeyCode::Char('b') => self.open_branch_diff(),
             KeyCode::Char('o') => {
@@ -2458,6 +2495,43 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.move_sel(isize::MAX),
             _ => {}
         }
+    }
+
+    /// A key while the `/` prompt is open: Enter applies (whitespace-separated pathspecs,
+    /// nothing = the whole graph), Esc cancels.
+    fn on_filter_key(&mut self, k: KeyEvent) {
+        let Some(input) = self.filter_input.as_mut() else {
+            return;
+        };
+        match k.code {
+            KeyCode::Enter => {
+                let filter = input.split_whitespace().map(str::to_string).collect();
+                self.filter_input = None;
+                self.set_filter(filter);
+            }
+            KeyCode::Esc => self.filter_input = None,
+            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.filter_input = None,
+            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => input.clear(),
+            KeyCode::Backspace => {
+                input.pop();
+            }
+            KeyCode::Char(c) => input.push(c),
+            _ => {}
+        }
+    }
+
+    /// Limit the shown repository's graph to `filter` (pathspecs relative to its root).
+    fn set_filter(&mut self, filter: Vec<String>) {
+        let Some(repo) = self.repos.get_mut(self.active) else {
+            return;
+        };
+        if repo.filter == filter {
+            return;
+        }
+        repo.filter = filter;
+        repo.more_requested_at = 0;
+        repo.worker.request(Request::Filter(repo.filter.clone()));
+        self.focus = Focus::Graph;
     }
 
     fn page(&self) -> usize {

@@ -24,7 +24,10 @@ const FORMAT: &str = "--format=%H%x00%P%x00%an%x00%at%x00%s";
 /// Load up to `limit` commits reachable from branches, remotes, tags and the given extra
 /// revisions (worktree HEADs, which may be detached). Stash and notes refs are deliberately
 /// excluded: they are noise in an overview.
-pub fn load(dir: &Path, limit: usize, heads: &[String]) -> Result<Vec<Commit>> {
+///
+/// With `paths` (pathspecs relative to the repository root), only commits that changed them,
+/// with parents rewritten to the nearest such ancestor ([`FILTER_ARGS`]) so lanes still connect.
+pub fn load(dir: &Path, limit: usize, heads: &[String], paths: &[String]) -> Result<Vec<Commit>> {
     let mut args: Vec<String> = [
         "log",
         "--topo-order",
@@ -39,11 +42,36 @@ pub fn load(dir: &Path, limit: usize, heads: &[String]) -> Result<Vec<Commit>> {
     .iter()
     .map(|s| s.to_string())
     .collect();
+    if !paths.is_empty() {
+        args.extend(FILTER_ARGS.iter().map(|s| s.to_string()));
+    }
     args.push(format!("--max-count={limit}"));
     args.extend(heads.iter().cloned());
     args.push("--".into());
+    args.extend(paths.iter().cloned());
     let raw = super::run(dir, &args)?;
     Ok(parse(&raw))
+}
+
+/// History simplification for a path-limited graph: `--parents` makes `%P` the rewritten
+/// parents (without it `%P` names commits the filter dropped, and lanes break), and
+/// `--full-history --simplify-merges` keeps side branches that touched the paths while dropping
+/// merges that add nothing.
+const FILTER_ARGS: [&str; 3] = ["--parents", "--full-history", "--simplify-merges"];
+
+/// The newest commit reachable from `rev` that changed `paths`, as the filtered graph shows it
+/// (where a worktree whose HEAD didn't touch them is labelled).
+pub fn nearest(dir: &Path, rev: &str, paths: &[String]) -> Result<Option<String>> {
+    let mut args: Vec<String> = ["rev-list", "--topo-order", "--max-count=1"]
+        .iter()
+        .chain(FILTER_ARGS.iter())
+        .map(|s| s.to_string())
+        .collect();
+    args.push(rev.to_string());
+    args.push("--".into());
+    args.extend(paths.iter().cloned());
+    let raw = super::run(dir, &args)?;
+    Ok(lossy(&raw).split_whitespace().next().map(str::to_string))
 }
 
 /// Commit time and subject of exactly the given commits (no history walk), in one process.

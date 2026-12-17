@@ -365,9 +365,44 @@ pub struct Snapshot {
     pub error: Option<String>,
 }
 
+/// Whether `path` (relative to the worktree root) is within one of `filter`'s pathspecs: a file
+/// or a directory with everything below it. Anything with pathspec magic or wildcards counts as
+/// matching (the filtered graph then may show an uncommitted row with nothing in the filter).
+pub fn in_filter(path: &str, filter: &[String]) -> bool {
+    filter.iter().any(|f| {
+        if f.starts_with(':') || f.contains(['*', '?', '[']) {
+            return true;
+        }
+        let f = f.trim_end_matches('/');
+        let p = path.trim_end_matches('/');
+        f.is_empty()
+            || f == "."
+            || p == f
+            || p.strip_prefix(f).is_some_and(|rest| rest.starts_with('/'))
+            // An untracked directory `dir/` contains the filtered path.
+            || (path.ends_with('/') && f.strip_prefix(p).is_some_and(|rest| rest.starts_with('/')))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_matches_files_and_directories() {
+        let f = |p: &str| vec![p.to_string()];
+        assert!(in_filter("src/a.rs", &f("src/a.rs")));
+        assert!(in_filter("src/a.rs", &f("src")));
+        assert!(in_filter("src/a.rs", &f("src/")));
+        assert!(!in_filter("src2/a.rs", &f("src")));
+        assert!(!in_filter("src/a.rs", &f("src/a")));
+        // An untracked directory may hold the filtered file.
+        assert!(in_filter("src/new/", &f("src/new/x.rs")));
+        assert!(!in_filter("src/new/", &f("src/newer/x.rs")));
+        // Magic and wildcards: assumed to match.
+        assert!(in_filter("x", &f(":(glob)**/*.md")));
+        assert!(in_filter("x", &f("*.md")));
+    }
 
     fn wt(path: &str, branch: Option<&str>) -> WorktreeEntry {
         WorktreeEntry {

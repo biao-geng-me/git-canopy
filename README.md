@@ -109,6 +109,9 @@ git canopy [OPTIONS] [PATH | HOST:PATH...]
                           watched worktrees are re-checked every 10 minutes regardless
       --base <BRANCH>     branch to compare worktrees against (default: main, master, trunk,
                           develop, or the main worktree's branch)
+  -p, --path <PATHSPEC>   start with the graph limited to commits that changed PATHSPEC
+                          (relative to the current directory; repeatable); `/` and `F`
+                          change it later
       --layout <MODE>     stacked (graph above worktrees, default) or side
       --no-poll           never poll; update on file system events and `r` only
       --no-watch          disable file system notifications, poll only
@@ -168,6 +171,8 @@ On a shared filesystem (an HPC cluster's home, NFS) the same repository can be n
 | `Enter`, double-click | full diff view, opened at the file and line under the cursor |
 | `b` | diff vs base: everything the worktree changed since it forked from the base branch |
 | `o`, double-click a `⚠` overlap | overlaps: what this worktree and each overlapping one did to their shared files |
+| `/` | graph of some paths only: type files, directories or git pathspecs (from the repository root, space-separated); empty shows everything again |
+| `F` | graph of the file under the cursor (an expanded commit's file, or the diff view's file); elsewhere, the whole graph again |
 | `Tab` | switch between the graph, the worktree list and the shell (when one is open) |
 | `v` | stacked / side-by-side layout |
 | `a`, double-click an agent marker | herdr: jump to the worktree's agent pane |
@@ -189,6 +194,12 @@ graph (its `◌` row when dirty, else its HEAD commit), and focus stays on the l
 Each worktree and branch is drawn in the color of its graph lane: the `[name]` and branch labels in
 the graph and the worktree names in the list (remote branches are red). A dirty worktree is labelled
 once, on its `◌` row.
+
+With a path filter (`· only src/parser` in the graph title), the graph keeps only the commits that
+changed those paths, with lanes joined across the commits in between (git's `--parents
+--full-history --simplify-merges`). A worktree whose HEAD didn't change them is labelled on the
+newest commit that did, and gets a `◌` row only for uncommitted changes under them. The worktree
+list is unaffected.
 
 The diff view lists the changed files on top (status, path, `+`/`-` counts; the first entry is the
 commit message and diffstat, or a summary for a worktree) and shows the selected file's diff below.

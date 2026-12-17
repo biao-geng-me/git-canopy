@@ -31,8 +31,9 @@ use crate::herdr;
 use crate::model::Snapshot;
 use crate::watch::Request;
 
-/// Wire protocol version, checked in the hello: both sides must speak the same one.
-pub const PROTOCOL: u32 = 4;
+/// Wire protocol version, checked in the hello: both sides must speak the same one. 5: graph
+/// path filter (`Request::Filter`, `Graph::filter` / `shown_head`).
+pub const PROTOCOL: u32 = 5;
 
 /// Server → client.
 #[derive(Debug, Serialize, Deserialize)]

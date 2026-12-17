@@ -109,6 +109,19 @@ pub struct Graph {
     pub worktree_row: HashMap<PathBuf, usize>,
     /// More history exists beyond the loaded commits.
     pub truncated: bool,
+    /// Pathspecs the graph is limited to (relative to the repository root); empty = everything.
+    pub filter: Vec<String>,
+    /// With a filter: worktrees whose HEAD didn't change the filtered paths, and the commit they
+    /// are labelled on instead (the newest one that did).
+    pub shown_head: HashMap<PathBuf, String>,
+}
+
+impl Graph {
+    /// The commit a worktree is labelled on in this graph: its HEAD, or with a filter the
+    /// nearest ancestor that changed the filtered paths.
+    pub fn head_of<'a>(&'a self, w: &'a WorktreeView) -> Option<&'a str> {
+        self.shown_head.get(&w.path).or(w.head.as_ref()).map(String::as_str)
+    }
 }
 
 const U: u8 = 1;
@@ -447,6 +460,8 @@ impl Graph {
             commit_row,
             worktree_row,
             truncated,
+            filter: Vec::new(),
+            shown_head: HashMap::new(),
         }
     }
 }
