@@ -188,6 +188,10 @@ impl Handle {
         self.calls.cleanup_plan(target, base, reply);
     }
 
+    pub fn paths(&self, commits: Vec<String>, reply: Reply<Vec<String>>) {
+        self.calls.paths(commits, reply);
+    }
+
     pub fn cleanup_run(&self, plan: cleanup::Plan, chosen: Vec<bool>, reply: Reply<String>) {
         self.calls.cleanup_run(plan, chosen, reply);
     }
@@ -216,6 +220,26 @@ impl Calls {
         job("canopy-copy", reply, move || {
             let out = git::run(&dir, &["log", "-1", "--format=%B", &sha, "--"])?;
             Ok(String::from_utf8_lossy(&out).trim_end().to_string())
+        });
+    }
+
+    /// Every file and directory (`dir/`) in the trees of `commits`, sorted: the `/` prompt's
+    /// candidates.
+    pub fn paths(&self, commits: Vec<String>, reply: Reply<Vec<String>>) {
+        let dir = self.common_dir.clone();
+        job("canopy-paths", reply, move || {
+            let mut all = std::collections::BTreeSet::new();
+            for c in &commits {
+                let out = git::run(&dir, &["ls-tree", "-r", "-z", "--name-only", "--full-tree", c, "--"])?;
+                for p in out.split(|&b| b == 0).filter(|p| !p.is_empty()) {
+                    let p = String::from_utf8_lossy(p);
+                    for (i, _) in p.match_indices('/') {
+                        all.insert(p[..=i].to_string());
+                    }
+                    all.insert(p.into_owned());
+                }
+            }
+            Ok(all.into_iter().collect())
         });
     }
 

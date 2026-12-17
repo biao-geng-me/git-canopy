@@ -4,6 +4,7 @@
 //! Both overview panels are expandable lists (see [`inset`]): a row expands in place into its
 //! diff summary, a file into its diff, and Enter opens the full-screen [`DiffView`].
 
+pub mod complete;
 pub mod copy;
 mod diff_view;
 mod inset;
@@ -88,6 +89,12 @@ pub enum UiMsg {
     CleanupPlan(u64, Host, Result<Box<cleanup::Plan>, String>),
     /// Removing a worktree finished: the footer notice.
     CleanupDone(Result<String, String>),
+    /// The paths in the trees of `commits` in repository `repo` (`Repo::paths`).
+    Paths {
+        repo: u64,
+        commits: Vec<String>,
+        result: Result<Vec<String>, String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,7 +302,7 @@ pub struct App {
     /// `y` was pressed: the next key picks what to copy.
     pub copy_pending: bool,
     /// The `/` prompt's text while it is open (pathspecs for the graph filter).
-    pub filter_input: Option<String>,
+    pub filter_input: Option<complete::Prompt>,
     /// The cleanup popup: what can be deleted, waiting for the user to choose and confirm.
     pub confirm: Option<Confirm>,
     /// Where a worktree removal is (one at a time).
@@ -356,6 +363,9 @@ pub struct Repo {
     /// Pathspecs its graph is limited to (`/`, `F`, `--path`); its worker is asked again until
     /// a graph with them arrives (a remote serve that reconnected starts without one).
     pub filter: Vec<String>,
+    /// The `/` prompt's candidates: every path in the trees of these commits (its worktree
+    /// HEADs when last asked), once its worker answered.
+    paths: Option<(Vec<String>, Arc<Vec<String>>)>,
     /// Added because a herdr agent or workspace is in it (`--herdr-repos`), not from the
     /// command line: removed again once none has been for [`HERDR_REPO_GRACE`].
     pub from_herdr: bool,
@@ -449,6 +459,14 @@ impl Worker {
         match self {
             Worker::Local(h) => h.cleanup_run(plan, chosen, reply),
             Worker::Remote(Some(h)) => h.cleanup_run(plan, chosen, reply),
+            Worker::Remote(None) => reply(Err(NOT_CONNECTED.into())),
+        }
+    }
+
+    fn paths(&self, commits: Vec<String>, reply: watch::Reply<Vec<String>>) {
+        match self {
+            Worker::Local(h) => h.paths(commits, reply),
+            Worker::Remote(Some(h)) => h.paths(commits, reply),
             Worker::Remote(None) => reply(Err(NOT_CONNECTED.into())),
         }
     }
@@ -740,6 +758,7 @@ impl App {
             graph: Panel::default(),
             more_requested_at: 0,
             filter: self.cfg.filter.clone(),
+            paths: None,
             from_herdr,
             unseen_since: None,
         });
@@ -785,6 +804,7 @@ impl App {
                 graph: Panel::default(),
                 more_requested_at: 0,
                 filter: self.cfg.filter.clone(),
+                paths: None,
                 from_herdr: false,
                 unseen_since: None,
             });
@@ -1045,6 +1065,7 @@ impl App {
             graph: Panel::default(),
             more_requested_at: 0,
             filter: self.cfg.filter.clone(),
+            paths: None,
             from_herdr: m.from_herdr,
             unseen_since: m.unseen_since,
         });
@@ -1201,6 +1222,7 @@ impl App {
                         graph: Panel::default(),
                         more_requested_at: 0,
                         filter: self.cfg.filter.clone(),
+                        paths: None,
                         from_herdr: true,
                         unseen_since: None,
                     });
@@ -2018,6 +2040,17 @@ impl App {
                     self.notice = Some(e);
                 }
             },
+            UiMsg::Paths { repo, commits, result } => {
+                let Some(r) = self.repos.iter_mut().find(|r| r.id == repo) else {
+                    return;
+                };
+                let paths = Arc::new(result.unwrap_or_default());
+                r.paths = Some((commits, paths.clone()));
+                let shown = self.repos.get(self.active).is_some_and(|r| r.id == repo);
+                if let Some(p) = self.filter_input.as_mut().filter(|_| shown) {
+                    p.update(&paths);
+                }
+            }
             UiMsg::CleanupDone(result) => {
                 self.cleaning = Cleaning::Idle;
                 self.notice = Some(result.unwrap_or_else(|e| e));
@@ -2426,13 +2459,7 @@ impl App {
                 }
             }
             KeyCode::Char('t') => self.open_git_tui(),
-            KeyCode::Char('/') => {
-                self.filter_input = Some(
-                    self.repos
-                        .get(self.active)
-                        .map_or(String::new(), |r| r.filter.join(" ")),
-                )
-            }
+            KeyCode::Char('/') => self.open_filter_prompt(),
             // The graph of the file under the cursor; elsewhere, the whole graph again.
             KeyCode::Char('F') => match self.copy_ctx().file {
                 Some(file) => self.set_filter(vec![file]),
@@ -2499,25 +2526,97 @@ impl App {
 
     /// A key while the `/` prompt is open: Enter applies (whitespace-separated pathspecs,
     /// nothing = the whole graph), Esc cancels.
+    /// Tab takes the highlighted path candidate (else the first), `↑`/`↓` highlight one, and
+    /// Enter on a highlighted one takes it before applying.
     fn on_filter_key(&mut self, k: KeyEvent) {
-        let Some(input) = self.filter_input.as_mut() else {
+        let paths = self.prompt_paths();
+        let Some(p) = self.filter_input.as_mut() else {
             return;
         };
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Enter => {
-                let filter = input.split_whitespace().map(str::to_string).collect();
+                if p.pick.is_some() {
+                    p.accept(&paths);
+                }
+                let filter = p.text.split_whitespace().map(str::to_string).collect();
                 self.filter_input = None;
                 self.set_filter(filter);
             }
             KeyCode::Esc => self.filter_input = None,
-            KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => self.filter_input = None,
-            KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => input.clear(),
-            KeyCode::Backspace => {
-                input.pop();
+            KeyCode::Char('c') if ctrl => self.filter_input = None,
+            KeyCode::Tab => {
+                p.accept(&paths);
             }
-            KeyCode::Char(c) => input.push(c),
+            KeyCode::Down => p.move_pick(1),
+            KeyCode::Char('n') if ctrl => p.move_pick(1),
+            KeyCode::Up | KeyCode::BackTab => p.move_pick(-1),
+            KeyCode::Char('p') if ctrl => p.move_pick(-1),
+            KeyCode::Char('u') if ctrl => {
+                p.text.clear();
+                p.update(&paths);
+            }
+            KeyCode::Char('w') if ctrl => {
+                let t = p.text.trim_end_matches(char::is_whitespace);
+                let keep = t.trim_end_matches(|c: char| c != '/' && !c.is_whitespace());
+                // `src/ui/` → `src/`: a trailing slash goes with the name before it.
+                let keep = if keep.len() == t.len() {
+                    t[..t.len() - 1].trim_end_matches(|c: char| c != '/' && !c.is_whitespace())
+                } else {
+                    keep
+                };
+                p.text.truncate(keep.len());
+                p.update(&paths);
+            }
+            KeyCode::Backspace => {
+                p.text.pop();
+                p.update(&paths);
+            }
+            KeyCode::Char(c) if !ctrl => {
+                p.text.push(c);
+                p.update(&paths);
+            }
             _ => {}
         }
+    }
+
+    /// Open the `/` prompt with the shown graph's filter, and ask for the path candidates
+    /// unless they are known for its worktrees' current HEADs.
+    fn open_filter_prompt(&mut self) {
+        let Some(repo) = self.repos.get(self.active) else {
+            return;
+        };
+        let mut commits: Vec<String> = repo.snap.worktrees.iter().filter_map(|w| w.head.clone()).collect();
+        commits.sort();
+        commits.dedup();
+        let mut text = repo.filter.join(" ");
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        self.filter_input = Some(complete::Prompt::new(text, &self.prompt_paths()));
+        if repo.paths.as_ref().is_some_and(|(c, _)| *c == commits) || commits.is_empty() {
+            return;
+        }
+        let (tx, id) = (self.tx.clone(), repo.id);
+        let key = commits.clone();
+        repo.worker.paths(
+            commits,
+            Box::new(move |result| {
+                let _ = tx.send(UiMsg::Paths {
+                    repo: id,
+                    commits: key,
+                    result,
+                });
+            }),
+        );
+    }
+
+    /// The shown repository's path candidates (empty until its worker answered).
+    fn prompt_paths(&self) -> Arc<Vec<String>> {
+        self.repos
+            .get(self.active)
+            .and_then(|r| r.paths.as_ref())
+            .map_or_else(Arc::default, |(_, p)| p.clone())
     }
 
     /// Limit the shown repository's graph to `filter` (pathspecs relative to its root).

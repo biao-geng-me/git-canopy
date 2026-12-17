@@ -130,6 +130,8 @@ pub enum Call {
         plan: Box<Plan>,
         chosen: Vec<bool>,
     },
+    /// Every file and directory in these commits' trees (`Calls::paths`).
+    Paths(Vec<String>),
     /// Ask the server's herdr to focus this agent pane (`a`); answered with empty text.
     FocusAgent(String),
 }
@@ -139,6 +141,7 @@ pub enum Answer {
     Doc(DiffDoc),
     Text(String),
     Plan(Box<Plan>),
+    Paths(Vec<String>),
     /// For [`ToServer::Discover`]: each directory's repository (`None`: not in one).
     Found(Vec<(PathBuf, Option<RepoInfo>)>),
 }

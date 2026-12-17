@@ -171,7 +171,7 @@ On a shared filesystem (an HPC cluster's home, NFS) the same repository can be n
 | `Enter`, double-click | full diff view, opened at the file and line under the cursor |
 | `b` | diff vs base: everything the worktree changed since it forked from the base branch |
 | `o`, double-click a `⚠` overlap | overlaps: what this worktree and each overlapping one did to their shared files |
-| `/` | graph of some paths only: type files, directories or git pathspecs (from the repository root, space-separated); empty shows everything again |
+| `/` | graph of some paths only: type files, directories or git pathspecs (from the repository root, space-separated); empty shows everything again. A list of matching paths follows what you type (a directory's entries, then any path whose name contains it): `Tab` completes, `↑`/`↓` pick, `Enter` takes the highlighted one and applies |
 | `F` | graph of the file under the cursor (an expanded commit's file, or the diff view's file); elsewhere, the whole graph again |
 | `Tab` | switch between the graph, the worktree list and the shell (when one is open) |
 | `v` | stacked / side-by-side layout |

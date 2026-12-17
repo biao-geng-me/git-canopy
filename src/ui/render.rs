@@ -76,6 +76,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_graph(f, app, graph_area);
     draw_shell(f, app, shell_area);
     draw_footer(f, app, footer);
+    draw_path_candidates(f, app, footer);
     if let Some(c) = &app.confirm {
         draw_confirm(f, c);
     }
@@ -1978,6 +1979,76 @@ fn term_color(c: vt100::Color) -> Color {
     }
 }
 
+/// Rows of path candidates shown at once under the `/` prompt.
+const CANDIDATES_SHOWN: usize = 10;
+
+/// The `/` prompt's path candidates: a popup standing on the prompt line, under the word
+/// being completed.
+fn draw_path_candidates(f: &mut Frame, app: &App, footer: Rect) {
+    let Some(p) = &app.filter_input else { return };
+    if p.cands.is_empty() || footer.height < 2 {
+        return;
+    }
+    let screen = f.area();
+    let rows = p.cands.len().min(CANDIDATES_SHOWN);
+    let bottom = footer.y + footer.height - 1; // the prompt line
+    let h = (rows as u16 + 2).min(bottom.saturating_sub(screen.y));
+    if h < 3 {
+        return;
+    }
+    let widest = p.cands.iter().map(|c| c.width()).max().unwrap_or(0);
+    let w = (widest as u16 + 4).min(screen.width);
+    let typed = p.text.len() - p.word().len();
+    let col = footer.x + " graph of: ".len() as u16 + p.text[..typed].width() as u16;
+    let x = col.saturating_sub(2).min(screen.right().saturating_sub(w));
+    let area = Rect::new(x, bottom - h, w, h);
+    let shown = (h - 2) as usize;
+    let top = p.pick.map_or(0, |i| (i + 1).saturating_sub(shown));
+    let lines: Vec<Line> = p
+        .cands
+        .iter()
+        .enumerate()
+        .skip(top)
+        .take(shown)
+        .map(|(i, c)| {
+            let (dir, name) = match c.trim_end_matches('/').rfind('/') {
+                Some(j) => c.split_at(j + 1),
+                None => ("", c.as_str()),
+            };
+            let name_style = if c.ends_with('/') {
+                Style::new().fg(Color::Blue)
+            } else {
+                Style::new()
+            };
+            let line = Line::from(vec![
+                Span::styled(dir, Style::new().fg(C_DIM)),
+                Span::styled(name, name_style),
+            ]);
+            if p.pick == Some(i) {
+                line.style(Style::new().bg(SEL_FOCUSED))
+            } else {
+                line
+            }
+        })
+        .collect();
+    let mut block = Block::bordered()
+        .border_style(Style::new().fg(C_DIM))
+        .padding(Padding::horizontal(1));
+    if p.cands.len() > shown {
+        let more = if p.cands.len() >= crate::ui::complete::MAX {
+            "+"
+        } else {
+            ""
+        };
+        let pos = p.pick.map_or(String::new(), |i| format!("{} of ", i + 1));
+        block = block.title_bottom(
+            Line::styled(format!(" {pos}{}{more} ", p.cands.len()), Style::new().fg(C_DIM)).right_aligned(),
+        );
+    }
+    f.render_widget(Clear, area);
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let [details, hints] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
     let key = |k: &'static str| Span::styled(k, Style::new().fg(Color::Cyan));
@@ -1995,10 +2066,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     if let Some(input) = &app.filter_input {
         let line = Line::from(vec![
             Span::styled(" graph of: ", Style::new().fg(Color::Cyan)),
-            Span::raw(input.clone()),
+            Span::raw(input.text.clone()),
             Span::styled("█", Style::new().fg(Color::Cyan)),
             Span::styled(
-                "   paths from the repo root, space-separated; Enter applies (empty: all), Esc cancels",
+                "   paths from the repo root, space-separated; Tab completes, ↑↓ pick, Enter applies (empty: all), Esc cancels",
                 Style::new().fg(C_DIM),
             ),
         ]);

@@ -170,6 +170,7 @@ fn dispatch(h: &Calls, call: Call, id: u64, tx: &Sender<Out>) {
             h.cleanup_plan(target, base, reply(tx, id, |p| Answer::Plan(Box::new(p))))
         }
         Call::CleanupRun { plan, chosen } => h.cleanup_run(*plan, chosen, reply(tx, id, Answer::Text)),
+        Call::Paths(commits) => h.paths(commits, reply(tx, id, Answer::Paths)),
         Call::FocusAgent(pane) => {
             herdr::focus(pane);
             reply(tx, id, Answer::Text)(Ok(String::new()));

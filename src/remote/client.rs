@@ -288,6 +288,13 @@ fn text(a: Answer) -> Option<String> {
     }
 }
 
+fn paths(a: Answer) -> Option<Vec<String>> {
+    match a {
+        Answer::Paths(p) => Some(p),
+        _ => None,
+    }
+}
+
 fn plan(a: Answer) -> Option<Plan> {
     match a {
         Answer::Plan(p) => Some(*p),
@@ -327,6 +334,10 @@ impl RemoteHandle {
             },
             expect(reply, text),
         );
+    }
+
+    pub fn paths(&self, commits: Vec<String>, reply: Reply<Vec<String>>) {
+        self.conn.call(self.repo, Call::Paths(commits), expect(reply, paths));
     }
 
     /// Ask the server's herdr to focus agent pane `pane`.
