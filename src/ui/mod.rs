@@ -573,7 +573,7 @@ impl App {
             snap: Arc::new(Snapshot::default()),
             interval_ms: cfg.interval.as_millis(),
             layout,
-            focus: Focus::Worktrees,
+            focus: Focus::Graph,
             wt: Panel::default(),
             graph: Panel::default(),
             docs: HashMap::new(),
@@ -4015,6 +4015,7 @@ mod tests {
             [WtRef::Header(0), WtRef::Tree(0, 0), WtRef::Tree(0, 1), WtRef::Header(1)]
         );
         // Space on a header folds it; the cursor stays on the header.
+        app.focus = Focus::Worktrees;
         app.set_cursor(Focus::Worktrees, 0);
         app.on_key(key(' '));
         assert_eq!(app.wt_rows, [WtRef::Header(0), WtRef::Header(1)]);
