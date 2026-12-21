@@ -1581,7 +1581,7 @@ fn stat_line(line: &str) -> Option<Line<'static>> {
 
 /// Drop the first `cols` display columns of `s`.
 /// Row `k` of a diff line wrapped to `width` columns (`None`: the whole line): the first row
-/// as is, continuation rows behind a dim `↪` in the +/- column, in the line's color.
+/// as is, continuation rows behind a blank +/- column, in the line's color.
 fn diff_row(line: &str, width: Option<usize>, k: usize) -> Vec<Span<'static>> {
     let style = diff_line_style(line);
     let Some(w) = width else {
@@ -1594,7 +1594,7 @@ fn diff_row(line: &str, width: Option<usize>, k: usize) -> Vec<Span<'static>> {
     if k == 0 {
         vec![Span::styled(text, style)]
     } else {
-        vec![Span::styled("↪", Style::new().fg(C_DIM)), Span::styled(text, style)]
+        vec![Span::raw(" "), Span::styled(text, style)]
     }
 }
 
