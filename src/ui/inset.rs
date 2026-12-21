@@ -36,8 +36,8 @@ pub enum Item {
     Message(usize),
     /// File `i` of the doc.
     File(usize),
-    /// Line `line` of file `file`.
-    Diff(usize, usize),
+    /// Row `k` of line `line` of file `file` (`k` ≥ 1: continuation rows of a wrapped line).
+    Diff(usize, usize, usize),
     /// `n` more lines of file `file` not shown inline.
     More(usize, usize),
 }
@@ -176,6 +176,8 @@ pub struct Open {
     pub subject_lines: usize,
     /// Lines the wrapped message body takes; `None` = one per message line.
     pub message_lines: Option<usize>,
+    /// Columns for a diff line when diffs wrap (`None`: one row per line, cut at the edge).
+    pub diff_width: Option<usize>,
 }
 
 /// The visual lines of a panel with `n` base rows and the given open rows.
@@ -218,7 +220,10 @@ fn inset_lines(open: &Open, entry: Option<&Entry>, exp: &Expansion, out: &mut Ve
         if exp.file_open(rk, &f.path) {
             let start = diff_start(f);
             let end = f.lines.len().min(start + MAX_INLINE);
-            out.extend((start..end).map(|li| item(Item::Diff(fi, li))));
+            for li in start..end {
+                let rows = open.diff_width.map_or(1, |w| wrap_ranges(&f.lines[li], w).len());
+                out.extend((0..rows).map(|k| item(Item::Diff(fi, li, k))));
+            }
             if f.lines.len() > end {
                 out.push(item(Item::More(fi, f.lines.len() - end)));
             }
@@ -256,6 +261,46 @@ pub fn wrap(text: &str, first: usize, rest: usize) -> Vec<String> {
         }
     }
     lines
+}
+
+/// Narrowest width that still wraps; below it lines are cut instead.
+pub const MIN_WRAP: usize = 8;
+
+/// The rows a diff line takes when wrapped to `width` columns, as byte ranges of `s`: the first
+/// row gets `width` columns, the others `width - 1` (their first column marks the continuation).
+/// A row breaks after its last space when that keeps at least half of it, else mid-word; spaces at
+/// the break stay at the end of the row. Below
+/// [`MIN_WRAP`] the line is one row.
+pub fn wrap_ranges(s: &str, width: usize) -> Vec<std::ops::Range<usize>> {
+    use unicode_width::UnicodeWidthChar;
+    if width < MIN_WRAP {
+        return std::iter::once(0..s.len()).collect();
+    }
+    let mut out = Vec::new();
+    let (mut start, mut w) = (0, 0);
+    // Byte index just after the last space in the current row, and the row's width up to there.
+    let mut space: Option<(usize, usize)> = None;
+    for (i, c) in s.char_indices() {
+        let cw = c.width().unwrap_or(0);
+        let limit = if out.is_empty() { width } else { width - 1 };
+        // A space never starts a row: past the edge it is invisible anyway.
+        if w > 0 && w + cw > limit && c != ' ' {
+            let (end, ew) = match space {
+                Some((e, ew)) if ew * 2 >= limit => (e, ew),
+                _ => (i, w),
+            };
+            out.push(start..end);
+            start = end;
+            w -= ew;
+            space = None;
+        }
+        w += cw;
+        if c == ' ' {
+            space = Some((i + 1, w));
+        }
+    }
+    out.push(start..s.len());
+    out
 }
 
 /// Position of base row `r` in `lines` (lines are ordered by row).
@@ -335,6 +380,7 @@ mod tests {
             target,
             subject_lines: 1,
             message_lines: None,
+            diff_width: None,
         };
         let lines = build(3, &[open(1, k.clone())], &exp, &docs);
         assert_eq!(lines[0], VLine::Row(0));
@@ -342,7 +388,11 @@ mod tests {
         assert_eq!(lines[2], VLine::Inset(1, Item::Message(0)));
         assert_eq!(lines[3], VLine::Inset(1, Item::File(0)));
         assert_eq!(lines[4], VLine::Inset(1, Item::File(1)));
-        assert_eq!(lines[5], VLine::Inset(1, Item::Diff(1, 1)), "starts at the hunk header");
+        assert_eq!(
+            lines[5],
+            VLine::Inset(1, Item::Diff(1, 1, 0)),
+            "starts at the hunk header"
+        );
         assert_eq!(lines[5 + MAX_INLINE], VLine::Inset(1, Item::More(1, 6)));
         assert_eq!(*lines.last().unwrap(), VLine::Row(2));
         assert_eq!(index_of_row(&lines, 2), Some(lines.len() - 1));
@@ -369,6 +419,56 @@ mod tests {
                 VLine::Inset(0, Item::Message(1)),
             ]
         );
+    }
+
+    #[test]
+    fn wraps_diff_lines() {
+        let rows = |s: &str, w| {
+            wrap_ranges(s, w)
+                .into_iter()
+                .map(|r| s[r].to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows("+short", 10), ["+short"]);
+        assert_eq!(rows("", 10), [""]);
+        // Breaks after a space; continuation rows are a column narrower.
+        assert_eq!(
+            rows("+the quick brown fox jumps", 10),
+            ["+the quick ", "brown fox ", "jumps"]
+        );
+        // No space in the second half of the row: mid-word.
+        assert_eq!(rows("+abcdefghijklmnop", 10), ["+abcdefghi", "jklmnop"]);
+        assert_eq!(rows("+a bcdefghijklmnop", 10), ["+a bcdefgh", "ijklmnop"]);
+        // Too narrow to wrap.
+        assert_eq!(rows("+abcdefghijklmnop", 4), ["+abcdefghijklmnop"]);
+    }
+
+    #[test]
+    fn wrapped_diff_lines_take_rows() {
+        let mut f = file("a", 2);
+        f.lines[2] = "+one two three four five six".into();
+        let docs = HashMap::from([(Key::Commit("x".into()), entry(vec![f]))]);
+        let mut exp = Expansion::default();
+        let key = Key::Commit("x".into());
+        exp.open(&key);
+        exp.toggle_file(&key, "a");
+        let open = |diff_width| Open {
+            row: 0,
+            row_key: key.clone(),
+            target: key.clone(),
+            subject_lines: 1,
+            message_lines: None,
+            diff_width,
+        };
+        let diff_rows = |o: Open| {
+            build(1, &[o], &exp, &docs)
+                .into_iter()
+                .filter(|l| matches!(l, VLine::Inset(_, Item::Diff(..))))
+                .count()
+        };
+        assert_eq!(diff_rows(open(None)), 3); // @@, two lines
+        // The long line takes 4 rows, the hunk header 2.
+        assert_eq!(diff_rows(open(Some(10))), 7);
     }
 
     #[test]

@@ -19,6 +19,8 @@ pub enum Action {
     None,
     Close,
     Reload,
+    /// `z`: lines wrap now (or not); the app keeps the setting for the graph and later views.
+    Wrap(bool),
     Help,
     Quit,
 }
@@ -36,8 +38,12 @@ pub struct DiffView {
     /// Selected entry: 0 is the overview, `i` is `files[i - 1]`.
     pub sel: usize,
     pub list_offset: usize,
+    /// The first line shown, and which of its rows when it wraps (`sub`).
     pub scroll: usize,
+    pub sub: usize,
     pub hscroll: usize,
+    /// Long lines wrap to the pane's width; else they are cut and `hscroll` pans.
+    pub wrap: bool,
     pub pane: Pane,
     /// Regions from the last render, for paging and mouse hit-testing.
     pub list_area: Rect,
@@ -60,7 +66,9 @@ impl DiffView {
             sel: 0,
             list_offset: 0,
             scroll: 0,
+            sub: 0,
             hscroll: 0,
+            wrap: true,
             pane: Pane::Files,
             list_area: Rect::default(),
             body_area: Rect::default(),
@@ -114,9 +122,10 @@ impl DiffView {
         matches!(self.target, diff::Target::Commit { .. })
     }
 
-    /// Land on `file` (`None` = overview) scrolled to `scroll` once loaded, with the diff focused.
+    /// Land on `file` (`None` = overview) scrolled to line `scroll` once loaded, with the diff focused.
     pub fn focus_on(&mut self, file: Option<String>, scroll: usize) {
         self.restore = Some((file, scroll));
+        self.sub = 0;
         self.pane = Pane::Body;
     }
 
@@ -143,6 +152,7 @@ impl DiffView {
                     None => {
                         self.sel = self.sel.min(self.entries() - 1);
                         self.scroll = 0;
+                        self.sub = 0;
                     }
                 }
             }
@@ -150,6 +160,7 @@ impl DiffView {
                 // Start on the first file; the overview is one step up.
                 self.sel = usize::from(self.has_files());
                 self.scroll = 0;
+                self.sub = 0;
             }
         }
         if !self.has_files() {
@@ -163,6 +174,7 @@ impl DiffView {
         if i != self.sel {
             self.sel = i;
             self.scroll = 0;
+            self.sub = 0;
             self.hscroll = 0;
         }
     }
@@ -176,13 +188,80 @@ impl DiffView {
         (super::render::content(self.body_area).height as isize).max(1)
     }
 
+    /// The width lines wrap to, if they wrap.
+    pub fn wrap_width(&self) -> Option<usize> {
+        let w = super::render::content(self.body_area).width as usize;
+        (self.wrap && w >= super::inset::MIN_WRAP).then_some(w)
+    }
+
+    /// Screen rows line `li` of the body takes.
+    fn rows(&self, li: usize) -> usize {
+        match (self.wrap_width(), self.body().get(li)) {
+            (Some(w), Some(l)) => super::inset::wrap_ranges(l, w).len(),
+            _ => 1,
+        }
+    }
+
+    /// The last scroll position that still fills the page: (line, row of that line).
+    fn max_pos(&self) -> (usize, usize) {
+        let mut need = self.page() as usize;
+        for li in (0..self.body().len()).rev() {
+            let rows = self.rows(li);
+            if rows >= need {
+                return (li, rows - need);
+            }
+            need -= rows;
+        }
+        (0, 0)
+    }
+
+    /// Scroll by `delta` screen rows (wrapped lines count each of their rows).
     fn scroll_by(&mut self, delta: isize) {
-        let max = self.body().len().saturating_sub(self.page() as usize) as isize;
-        self.scroll = (self.scroll as isize).saturating_add(delta).clamp(0, max.max(0)) as usize;
+        let n = self.body().len();
+        let mut li = self.scroll.min(n.saturating_sub(1));
+        let mut sub = self.sub.min(self.rows(li) - 1);
+        let mut left = delta.unsigned_abs();
+        if delta > 0 {
+            while left > 0 && li < n {
+                let rest = self.rows(li) - 1 - sub;
+                if left <= rest {
+                    sub += left;
+                    break;
+                }
+                left -= rest + 1;
+                li += 1;
+                sub = 0;
+            }
+        } else {
+            while left > 0 {
+                if left <= sub {
+                    sub -= left;
+                    break;
+                }
+                left -= sub + 1;
+                if li == 0 {
+                    sub = 0;
+                    break;
+                }
+                li -= 1;
+                sub = self.rows(li) - 1;
+            }
+        }
+        (self.scroll, self.sub) = (li, sub).min(self.max_pos());
     }
 
     fn pan(&mut self, delta: isize) {
-        self.hscroll = (self.hscroll as isize + delta).clamp(0, 10_000) as usize;
+        if !self.wrap {
+            self.hscroll = (self.hscroll as isize + delta).clamp(0, 10_000) as usize;
+        }
+    }
+
+    fn toggle_wrap(&mut self) -> Action {
+        self.wrap = !self.wrap;
+        self.sub = 0;
+        self.hscroll = 0;
+        self.scroll_by(0);
+        Action::Wrap(self.wrap)
     }
 
     pub fn on_key(&mut self, k: KeyEvent) -> Action {
@@ -196,6 +275,7 @@ impl DiffView {
             KeyCode::Esc => return Action::Close,
             KeyCode::Char('?') => return Action::Help,
             KeyCode::Char('r') => return Action::Reload,
+            KeyCode::Char('z') => return self.toggle_wrap(),
             KeyCode::Tab | KeyCode::BackTab if self.has_files() => {
                 self.pane = if self.pane == Pane::Files {
                     Pane::Body
@@ -341,5 +421,45 @@ mod tests {
         }));
         assert_eq!((v.sel, v.scroll), (0, 0));
         assert_eq!(v.pane, Pane::Body);
+    }
+
+    #[test]
+    fn wrapped_lines_scroll_by_rows() {
+        let mut v = view();
+        let w = super::super::render::content(v.body_area).width as usize;
+        // Line 1 takes three rows: a full first row and two continuation rows.
+        let long = format!("+{}", "x".repeat(w - 1 + (w - 1) * 2));
+        if let Some(Ok(doc)) = &mut v.doc {
+            doc.files[0].lines[1] = long;
+        }
+        v.on_key(key(KeyCode::Enter));
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push((v.scroll, v.sub));
+            v.on_key(key(KeyCode::Char('j')));
+        }
+        assert_eq!(seen, [(0, 0), (1, 0), (1, 1), (1, 2), (2, 0)]);
+        v.on_key(key(KeyCode::Char('k')));
+        v.on_key(key(KeyCode::Char('k')));
+        assert_eq!((v.scroll, v.sub), (1, 2));
+        // 52 rows, 10 per page: the last page starts 42 rows down, line 40.
+        v.on_key(key(KeyCode::Char('G')));
+        assert_eq!((v.scroll, v.sub), (40, 0));
+        v.on_key(key(KeyCode::Char('g')));
+        assert_eq!((v.scroll, v.sub), (0, 0));
+
+        // Without wrapping a line is one row, and ← → pan.
+        v.on_key(key(KeyCode::Char('j')));
+        v.on_key(key(KeyCode::Char('j')));
+        assert_eq!(v.on_key(key(KeyCode::Char('z'))), Action::Wrap(false));
+        assert_eq!((v.scroll, v.sub), (1, 0));
+        v.on_key(key(KeyCode::Char('j')));
+        assert_eq!((v.scroll, v.sub), (2, 0));
+        v.on_key(key(KeyCode::Right));
+        assert_eq!(v.hscroll, 8);
+        assert_eq!(v.on_key(key(KeyCode::Char('z'))), Action::Wrap(true));
+        assert_eq!(v.hscroll, 0);
+        v.on_key(key(KeyCode::Right));
+        assert_eq!(v.hscroll, 0, "no panning while wrapping");
     }
 }

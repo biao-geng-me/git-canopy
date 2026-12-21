@@ -717,11 +717,14 @@ fn inset_spans(app: &App, f: Focus, r: usize, item: Item) -> Vec<Span<'static>> 
             spans.extend(add_del_spans(file.adds, file.dels));
             spans
         }
-        Item::Diff(fi, li) => {
+        Item::Diff(fi, li, k) => {
             let Some(line) = file(fi).and_then(|f| f.lines.get(li)) else {
                 return vec![];
             };
-            vec![Span::raw("  "), Span::styled(line.clone(), diff_line_style(line))]
+            let mut spans = vec![Span::raw("  ")];
+            let wrap = app.wrap.then(|| app.graph.texts.get(&r).map(|t| t.diff)).flatten();
+            spans.extend(diff_row(line, wrap, k));
+            spans
         }
         Item::More(_, n) => vec![Span::styled(
             format!("  … {n} more lines · Enter for the full diff"),
@@ -1031,7 +1034,9 @@ pub(super) fn inset_text(app: &App, r: usize, width: usize) -> Option<InsetText>
         .row_doc(Focus::Graph, r)
         .filter(|e| e.doc.is_some())
         .map(|e| e.message.iter().flat_map(|l| inset::wrap(l, body, body)).collect());
-    Some(InsetText { subject, message })
+    // A diff line is drawn after two spaces.
+    let diff = body.saturating_sub(2);
+    Some(InsetText { subject, message, diff })
 }
 
 fn graph_line(app: &App, r: usize, now: i64, width: usize) -> Line<'static> {
@@ -1575,6 +1580,24 @@ fn stat_line(line: &str) -> Option<Line<'static>> {
 }
 
 /// Drop the first `cols` display columns of `s`.
+/// Row `k` of a diff line wrapped to `width` columns (`None`: the whole line): the first row
+/// as is, continuation rows behind a dim `↪` in the +/- column, in the line's color.
+fn diff_row(line: &str, width: Option<usize>, k: usize) -> Vec<Span<'static>> {
+    let style = diff_line_style(line);
+    let Some(w) = width else {
+        return vec![Span::styled(line.to_string(), style)];
+    };
+    let Some(range) = inset::wrap_ranges(line, w).into_iter().nth(k) else {
+        return vec![];
+    };
+    let text = line[range].to_string();
+    if k == 0 {
+        vec![Span::styled(text, style)]
+    } else {
+        vec![Span::styled("↪", Style::new().fg(C_DIM)), Span::styled(text, style)]
+    }
+}
+
 fn skip_cols(s: &str, cols: usize) -> &str {
     if cols == 0 {
         return s;
@@ -1828,8 +1851,23 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             Span::raw(" "),
         ],
     };
-    let position = if body.len() > height {
-        let end = (d.scroll + height).min(body.len());
+    // The rows on screen: (line, row of that line), from the scroll position down.
+    let wrap = d.wrap_width();
+    let mut shown: Vec<(usize, usize)> = Vec::with_capacity(height);
+    let mut sub = d.sub;
+    for (li, line) in body.iter().enumerate().skip(d.scroll) {
+        let rows = wrap.map_or(1, |w| inset::wrap_ranges(line, w).len());
+        shown.extend((sub.min(rows - 1)..rows).map(|k| (li, k)).take(height - shown.len()));
+        sub = 0;
+        if shown.len() == height {
+            break;
+        }
+    }
+    let at_end = shown.last().is_none_or(|&(li, k)| {
+        li + 1 >= body.len() && wrap.is_none_or(|w| k + 1 >= inset::wrap_ranges(&body[li], w).len())
+    });
+    let position = if d.scroll > 0 || d.sub > 0 || !at_end {
+        let end = shown.last().map_or(d.scroll, |&(li, _)| li) + 1;
         format!(" {}–{} of {} ", d.scroll + 1, end, body.len())
     } else {
         String::new()
@@ -1844,12 +1882,17 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             .lines()
             .map(|l| Line::styled(format!(" {l}"), Style::new().fg(C_CONFLICT)))
             .collect(),
-        Some(Ok(_)) => body[d.scroll.min(body.len())..]
+        Some(Ok(_)) => shown
             .iter()
-            .take(height)
-            .map(|l| {
-                let visible = skip_cols(l, d.hscroll);
-                stat_line(visible).unwrap_or_else(|| Line::styled(visible.to_string(), diff_line_style(l)))
+            .map(|&(li, k)| {
+                let l = &body[li];
+                match wrap {
+                    Some(w) if inset::wrap_ranges(l, w).len() > 1 => Line::from(diff_row(l, Some(w), k)),
+                    _ => {
+                        let visible = skip_cols(l, if wrap.is_some() { 0 } else { d.hscroll });
+                        stat_line(visible).unwrap_or_else(|| Line::styled(visible.to_string(), diff_line_style(l)))
+                    }
+                }
             })
             .collect(),
     };
@@ -1863,7 +1906,7 @@ fn draw_diff_footer(f: &mut Frame, app: &App, area: Rect) {
         crate::diff::Target::Commit { id, .. } => id.clone(),
         t => t.worktree().map(tilde).unwrap_or_default(),
     };
-    if d.hscroll > 0 {
+    if d.hscroll > 0 && !d.wrap {
         msg.push_str(&format!("  ·  scrolled right {} columns", d.hscroll));
     }
     let details_line = match &app.notice {
@@ -1887,11 +1930,13 @@ fn draw_diff_footer(f: &mut Frame, app: &App, area: Rect) {
             spans.extend([key("n/p"), text(" file  "), key("Tab"), text(" file list  ")]);
         }
     }
+    spans.extend([key("PgUp/PgDn"), text(" page  ")]);
+    if !d.wrap {
+        spans.extend([key("←→"), text(" pan  ")]);
+    }
     spans.extend([
-        key("PgUp/PgDn"),
-        text(" page  "),
-        key("←→"),
-        text(" pan  "),
+        key("z"),
+        text(if d.wrap { " unwrap  " } else { " wrap  " }),
         key("r"),
         text(" reload  "),
         key("y"),
@@ -2194,6 +2239,7 @@ const HELP: &[(&str, &str)] = &[
     ("Enter  dbl-click", "full diff view"),
     ("Tab", "switch panel"),
     ("v", "stacked / side-by-side layout"),
+    ("z", "wrap long diff lines / cut them (pan in diff view)"),
     ("a  dbl-click agent", "jump to the worktree's agent in herdr"),
     ("n", "next worktree whose agent is blocked (else done)"),
     ("f", "only active worktrees (changes, busy or done agents)"),
@@ -2229,7 +2275,8 @@ const HELP: &[(&str, &str)] = &[
     ("Tab  Enter  Esc", "file list ⇄ diff"),
     ("n p  ] [", "next / previous file"),
     ("PgUp PgDn  Space", "scroll diff"),
-    ("← →  h l", "scroll sideways"),
+    ("z", "wrap long lines / pan sideways"),
+    ("← →  h l", "scroll sideways (when not wrapping)"),
     ("F", "graph of this file"),
     ("r", "reload"),
     ("q", "back"),

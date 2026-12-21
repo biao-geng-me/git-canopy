@@ -138,7 +138,7 @@ impl App {
             },
         };
         let file = match line {
-            VLine::Inset(_, Item::File(fi) | Item::Diff(fi, _) | Item::More(fi, _)) => self.file_path(f, r, fi),
+            VLine::Inset(_, Item::File(fi) | Item::Diff(fi, ..) | Item::More(fi, _)) => self.file_path(f, r, fi),
             _ => None,
         };
         let on_commit = f == Focus::Graph && matches!(g.rows.get(r).map(|row| row.kind), Some(RowKind::Commit(_)));

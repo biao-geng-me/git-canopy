@@ -225,6 +225,8 @@ pub struct InsetText {
     pub subject: Vec<String>,
     /// The message body wrapped to the inset width, once loaded.
     pub message: Option<Vec<String>>,
+    /// Columns a diff line of this row's inset has.
+    pub diff: usize,
 }
 
 /// Identity of a visual line, stable across refreshes (for keeping the cursor in place).
@@ -292,6 +294,8 @@ pub struct App {
     pub areas: Areas,
     /// Graph width the open rows' text was wrapped for.
     pub wrap_width: usize,
+    /// Long diff lines wrap (graph insets and the diff view); else they are cut / panned (`z`).
+    pub wrap: bool,
     /// Clickable fields of the visible worktree rows, by worktree-list row (from the last render).
     pub wt_fields: HashMap<usize, WtFields>,
     pub shell: Option<Shell>,
@@ -590,6 +594,7 @@ impl App {
             quit: false,
             areas: Areas::default(),
             wrap_width: 0,
+            wrap: true,
             wt_fields: HashMap::new(),
             shell: None,
             shell_focus: false,
@@ -1713,6 +1718,7 @@ impl App {
                     target: self.target(f, row)?,
                     subject_lines: text.as_ref().map_or(1, |t| t.subject.len().max(1)),
                     message_lines: text.as_ref().and_then(|t| t.message.as_ref().map(Vec::len)),
+                    diff_width: text.as_ref().filter(|_| self.wrap).map(|t| t.diff),
                 };
                 if let Some(t) = text {
                     texts.insert(row, t);
@@ -1738,6 +1744,14 @@ impl App {
             self.rebuild();
             self.relocate(Focus::Graph, id);
         }
+    }
+
+    /// `z`: wrap long diff lines, or cut them (the diff view pans then); keeps the graph cursor.
+    fn set_wrap(&mut self, wrap: bool) {
+        self.wrap = wrap;
+        let id = self.line_id(Focus::Graph);
+        self.rebuild();
+        self.relocate(Focus::Graph, id);
     }
 
     /// Esc: fold the expansion around the cursor (back to its row), or every expansion.
@@ -1775,7 +1789,7 @@ impl App {
                 Item::Subject(i) => ItemId::Subject(i),
                 Item::Message(i) => ItemId::Message(i),
                 Item::File(fi) => ItemId::File(self.file_path(f, r, fi)?),
-                Item::Diff(fi, li) => ItemId::Diff(self.file_path(f, r, fi)?, li),
+                Item::Diff(fi, li, _) => ItemId::Diff(self.file_path(f, r, fi)?, li),
                 Item::More(fi, _) => ItemId::More(self.file_path(f, r, fi)?),
                 Item::Loading | Item::Error | Item::Empty => ItemId::Other,
             }),
@@ -1809,7 +1823,7 @@ impl App {
                         (ItemId::Subject(a), Item::Subject(b)) => *a == b,
                         (ItemId::Message(a), Item::Message(b)) => *a == b,
                         (ItemId::File(path), Item::File(fi)) => self.file_path(f, r, fi).as_ref() == Some(path),
-                        (ItemId::Diff(path, a), Item::Diff(fi, b)) => {
+                        (ItemId::Diff(path, a), Item::Diff(fi, b, _)) => {
                             *a == b && self.file_path(f, r, fi).as_ref() == Some(path)
                         }
                         (ItemId::More(path), Item::More(fi, _)) => self.file_path(f, r, fi).as_ref() == Some(path),
@@ -2472,6 +2486,7 @@ impl App {
                     self.open_overlaps(wi);
                 }
             }
+            KeyCode::Char('z') => self.set_wrap(!self.wrap),
             KeyCode::Char('v') => {
                 self.layout = match self.layout {
                     LayoutMode::Stacked => LayoutMode::Side,
@@ -2773,7 +2788,7 @@ impl App {
         let lines = &self.panel(f).lines;
         match l {
             VLine::Row(_) => self.panel_mut(f).exp.close(&rk),
-            VLine::Inset(r, Item::Diff(fi, _) | Item::More(fi, _)) => {
+            VLine::Inset(r, Item::Diff(fi, ..) | Item::More(fi, _)) => {
                 let header = (0..sel).rev().find(|&i| lines[i] == VLine::Inset(r, Item::File(fi)));
                 if let Some(path) = self.file_path(f, r, fi) {
                     self.panel_mut(f).exp.close_file(&rk, &path);
@@ -3292,7 +3307,7 @@ impl App {
             VLine::Row(_) => None,
             VLine::Inset(_, Item::Subject(_) | Item::Message(_)) => Some((None, 0)),
             VLine::Inset(_, Item::File(fi)) => self.file_path(f, r, fi).map(|p| (Some(p), 0)),
-            VLine::Inset(_, Item::Diff(fi, li)) => self.file_path(f, r, fi).map(|p| (Some(p), li.saturating_sub(3))),
+            VLine::Inset(_, Item::Diff(fi, li, _)) => self.file_path(f, r, fi).map(|p| (Some(p), li.saturating_sub(3))),
             VLine::Inset(_, Item::More(fi, _)) => self.row_doc(f, r).and_then(|e| {
                 let file = e.ok()?.files.get(fi)?;
                 Some((Some(file.path.clone()), inset::diff_start(file) + inset::MAX_INLINE - 3))
@@ -3303,6 +3318,7 @@ impl App {
         self.next_id += 1;
         let mut view = DiffView::new(self.next_id, title, target, self.worktree_stamp(&key));
         view.repo = self.repos[repo].id;
+        view.wrap = self.wrap;
         if let Some((file, scroll)) = focus {
             view.focus_on(file, scroll);
         }
@@ -3341,6 +3357,7 @@ impl App {
     /// Open `view` on the shown repository's data and load it.
     fn show_diff(&mut self, mut view: DiffView) {
         view.repo = self.repos.get(self.active).map_or(u64::MAX, |r| r.id);
+        view.wrap = self.wrap;
         self.diff = Some(view);
         self.spawn_diff_load();
     }
@@ -3363,6 +3380,7 @@ impl App {
             Action::None => {}
             Action::Close => self.diff = None,
             Action::Reload => self.reload_diff(),
+            Action::Wrap(wrap) => self.set_wrap(wrap),
             Action::Help => {
                 self.help = true;
                 self.help_scroll = 0;
