@@ -175,7 +175,7 @@ On a shared filesystem (an HPC cluster's home, NFS) the same repository can be n
 | `F` | graph of the file under the cursor (an expanded commit's file, or the diff view's file); elsewhere, the whole graph again |
 | `Tab` | switch between the graph, the worktree list and the shell (when one is open) |
 | `v` | stacked / side-by-side layout |
-| `z` | wrap long diff lines (the default), or cut them at the edge; also in the diff view, where unwrapped lines pan with `←` `→` |
+| `z`, `Z` | long diff lines wrap by default: `z` cuts the line under the cursor at the edge (or wraps it again), `Z` switches all lines; also in the diff view, where cut lines pan with `←` `→` |
 | `a`, double-click an agent marker | herdr: jump to the worktree's agent pane |
 | `n` | next worktree whose agent is blocked (else done); unfolds its repository |
 | `f` | only active worktrees: uncommitted changes, an agent working, blocked or done |
@@ -204,12 +204,11 @@ list is unaffected.
 
 The diff view lists the changed files on top (status, path, `+`/`-` counts; the first entry is the
 commit message and diffstat, or a summary for a worktree) and shows the selected file's diff below.
-`↑` `↓` pick a file, `Enter` or `Tab` moves into the diff where `↑` `↓` scroll, `Esc` or `Tab` goes back
-to the list. Anywhere: `n` / `p` next/previous file, `PgUp` `PgDn` `Space` scroll the diff, `z` turns
-wrapping of long lines off (`←` `→` then scroll sideways) and on again, `r` reloads, `q` goes back to the overview. A worktree diff reloads by itself when that
+`↑` `↓` pick a file, `Enter` or `Tab` moves into the diff where `↑` `↓` move a line cursor (opened from an expanded diff line in the graph, it starts on that line), `Esc` or `Tab` goes back
+to the list. Anywhere: `n` / `p` next/previous file, `PgUp` `PgDn` `Space` scroll the diff, `z` cuts the cursor line at the edge or wraps it again, `Z` all lines (`←` `→` scroll cut lines sideways), `r` reloads, `q` goes back to the overview. A worktree diff reloads by itself when that
 worktree's status changes, keeping the selected file and scroll position.
 
-The mouse works too: the line under the pointer is faintly highlighted; a click selects, a second click on the selected line expands or collapses it (on a worktree: its row in the graph), a double-click opens the full view; the wheel scrolls. Clicking a worktree always moves the graph to it, also when the graph cursor was moved elsewhere.
+The mouse works too: the line under the pointer is faintly highlighted; a click selects, a second click on the selected line expands or collapses it (on a worktree: its row in the graph), a double-click opens the full view; the wheel scrolls. Dragging over lines in the graph or the diff view selects them and copies them on release: whole lines as text, without the graph's lanes and with wrapped lines in one piece (a commit as its short sha and subject, a file as its path, diff lines as they are). Your terminal's own selection usually still works with Shift held. Clicking a worktree always moves the graph to it, also when the graph cursor was moved elsewhere.
 
 ### Markers
 

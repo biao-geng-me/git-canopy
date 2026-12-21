@@ -32,6 +32,8 @@ const SEL_FOCUSED: Color = Color::Indexed(238);
 const SEL_UNFOCUSED: Color = Color::Indexed(235);
 /// The line under the mouse pointer: fainter than the selection.
 const HOVER: Color = Color::Indexed(236);
+/// Lines a mouse drag selected (and copied).
+const SELECTION: Color = Color::Indexed(24);
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let [main, rule, footer] =
@@ -123,6 +125,7 @@ fn paint_rows(
     sel: Option<usize>,
     hover: Option<u16>,
     focused: bool,
+    selection: Option<(usize, usize)>,
 ) {
     for (i, line) in lines.into_iter().enumerate() {
         if i as u16 >= inner.height {
@@ -134,7 +137,9 @@ fn paint_rows(
             ..inner
         };
         let mut p = Paragraph::new(line);
-        if sel == Some(i) {
+        if selection.is_some_and(|(lo, hi)| (lo..=hi).contains(&i)) {
+            p = p.style(Style::new().bg(SELECTION));
+        } else if sel == Some(i) {
             p = p.style(Style::new().bg(if focused { SEL_FOCUSED } else { SEL_UNFOCUSED }));
         } else if hover == Some(row.y) {
             p = p.style(Style::new().bg(HOVER));
@@ -722,7 +727,12 @@ fn inset_spans(app: &App, f: Focus, r: usize, item: Item) -> Vec<Span<'static>> 
                 return vec![];
             };
             let mut spans = vec![Span::raw("  ")];
-            let wrap = app.wrap.then(|| app.graph.texts.get(&r).map(|t| t.diff)).flatten();
+            let wrap = app
+                .graph
+                .texts
+                .get(&r)
+                .map(|t| t.diff)
+                .filter(|_| app.inset_line_wraps(r, fi, li));
             spans.extend(diff_row(line, wrap, k));
             spans
         }
@@ -879,7 +889,7 @@ fn draw_worktrees(f: &mut Frame, app: &mut App, area: Rect, wide: bool) {
         .collect();
     app.wt_fields = fields;
     let sel = app.wt.pos.sel.checked_sub(app.wt.pos.offset);
-    paint_rows(f, inner, lines, sel, hover_row(app, Focus::Worktrees), true);
+    paint_rows(f, inner, lines, sel, hover_row(app, Focus::Worktrees), true, None);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1192,7 +1202,12 @@ fn draw_graph(f: &mut Frame, app: &mut App, area: Rect) {
         )));
     }
     let sel = app.graph.pos.sel.checked_sub(app.graph.pos.offset);
-    paint_rows(f, inner, lines, sel, hover_row(app, Focus::Graph), true);
+    let off = app.graph.pos.offset;
+    let selection = app
+        .graph_selection
+        .map(|(lo, hi)| (lo.saturating_sub(off), hi.saturating_sub(off)))
+        .filter(|_| app.graph_selection.is_some_and(|(_, hi)| hi >= off));
+    paint_rows(f, inner, lines, sel, hover_row(app, Focus::Graph), true, selection);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1826,13 +1841,16 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             })
             .collect();
         let sel = d.sel.checked_sub(d.list_offset);
-        paint_rows(f, inner, lines, sel, d.hover, d.pane == Pane::Files);
+        paint_rows(f, inner, lines, sel, d.hover, d.pane == Pane::Files, None);
         body
     } else {
         d.list_area = Rect::default();
         area
     };
     d.body_area = body_area;
+    if d.place {
+        d.place_cursor();
+    }
 
     let height = content(body_area).height as usize;
     let body = d.body();
@@ -1852,20 +1870,21 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
         ],
     };
     // The rows on screen: (line, row of that line), from the scroll position down.
-    let wrap = d.wrap_width();
+    let width = d.wrap_width();
+    let wraps = |li: usize| width.filter(|_| d.line_wraps(li));
     let mut shown: Vec<(usize, usize)> = Vec::with_capacity(height);
     let mut sub = d.sub;
-    for (li, line) in body.iter().enumerate().skip(d.scroll) {
-        let rows = wrap.map_or(1, |w| inset::wrap_ranges(line, w).len());
+    for li in d.scroll..body.len() {
+        let rows = d.rows(li);
         shown.extend((sub.min(rows - 1)..rows).map(|k| (li, k)).take(height - shown.len()));
         sub = 0;
         if shown.len() == height {
             break;
         }
     }
-    let at_end = shown.last().is_none_or(|&(li, k)| {
-        li + 1 >= body.len() && wrap.is_none_or(|w| k + 1 >= inset::wrap_ranges(&body[li], w).len())
-    });
+    let at_end = shown
+        .last()
+        .is_none_or(|&(li, k)| li + 1 >= body.len() && k + 1 >= d.rows(li));
     let position = if d.scroll > 0 || d.sub > 0 || !at_end {
         let end = shown.last().map_or(d.scroll, |&(li, _)| li) + 1;
         format!(" {}–{} of {} ", d.scroll + 1, end, body.len())
@@ -1886,17 +1905,37 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             .iter()
             .map(|&(li, k)| {
                 let l = &body[li];
-                match wrap {
-                    Some(w) if inset::wrap_ranges(l, w).len() > 1 => Line::from(diff_row(l, Some(w), k)),
-                    _ => {
-                        let visible = skip_cols(l, if wrap.is_some() { 0 } else { d.hscroll });
+                match wraps(li) {
+                    Some(w) if d.rows(li) > 1 => Line::from(diff_row(l, Some(w), k)),
+                    // Wrapping lines don't pan (the ones that fit have nothing to pan to).
+                    w => {
+                        let visible = skip_cols(l, if w.is_some() { 0 } else { d.hscroll });
                         stat_line(visible).unwrap_or_else(|| Line::styled(visible.to_string(), diff_line_style(l)))
                     }
                 }
             })
             .collect(),
     };
-    f.render_widget(Paragraph::new(lines), inner);
+    // The cursor line (all its rows) and a drag's selection.
+    let loaded = matches!(d.doc, Some(Ok(_)));
+    let selection = d.selection();
+    for (i, line) in lines.into_iter().enumerate().take(inner.height as usize) {
+        let row = Rect {
+            y: inner.y + i as u16,
+            height: 1,
+            ..inner
+        };
+        let mut p = Paragraph::new(line);
+        if let Some(&(li, _)) = shown.get(i).filter(|_| loaded) {
+            if selection.is_some_and(|(lo, hi)| (lo..=hi).contains(&li)) {
+                p = p.style(Style::new().bg(SELECTION));
+            } else if li == d.cur {
+                p = p.style(Style::new().bg(if focused { SEL_FOCUSED } else { SEL_UNFOCUSED }));
+            }
+        }
+        f.render_widget(p, row);
+    }
+    d.shown = shown;
 }
 
 fn draw_diff_footer(f: &mut Frame, app: &App, area: Rect) {
@@ -1925,18 +1964,22 @@ fn draw_diff_footer(f: &mut Frame, app: &App, area: Rect) {
     if d.pane == Pane::Files && d.has_files() {
         spans.extend([key("↑↓"), text(" file  "), key("Enter/Tab"), text(" into diff  ")]);
     } else {
-        spans.extend([key("↑↓"), text(" scroll  ")]);
+        spans.extend([key("↑↓"), text(" move  ")]);
         if d.has_files() {
             spans.extend([key("n/p"), text(" file  "), key("Tab"), text(" file list  ")]);
         }
     }
     spans.extend([key("PgUp/PgDn"), text(" page  ")]);
-    if !d.wrap {
+    if !d.wrap || !d.flipped.is_empty() {
         spans.extend([key("←→"), text(" pan  ")]);
     }
     spans.extend([
-        key("z"),
-        text(if d.wrap { " unwrap  " } else { " wrap  " }),
+        key("z/Z"),
+        text(if d.wrap {
+            " unwrap line/all  "
+        } else {
+            " wrap line/all  "
+        }),
         key("r"),
         text(" reload  "),
         key("y"),
@@ -2239,7 +2282,8 @@ const HELP: &[(&str, &str)] = &[
     ("Enter  dbl-click", "full diff view"),
     ("Tab", "switch panel"),
     ("v", "stacked / side-by-side layout"),
-    ("z", "wrap long diff lines / cut them (pan in diff view)"),
+    ("z  Z", "wrap / cut the diff line under the cursor / all"),
+    ("drag", "select lines and copy them (no lanes, unwrapped)"),
     ("a  dbl-click agent", "jump to the worktree's agent in herdr"),
     ("n", "next worktree whose agent is blocked (else done)"),
     ("f", "only active worktrees (changes, busy or done agents)"),
@@ -2271,12 +2315,13 @@ const HELP: &[(&str, &str)] = &[
     ("q  Ctrl-C", "quit"),
     ("", ""),
     ("in diff view:", ""),
-    ("↑ ↓  j k", "pick file / scroll diff"),
+    ("↑ ↓  j k", "pick file / move in the diff"),
     ("Tab  Enter  Esc", "file list ⇄ diff"),
     ("n p  ] [", "next / previous file"),
     ("PgUp PgDn  Space", "scroll diff"),
-    ("z", "wrap long lines / pan sideways"),
-    ("← →  h l", "scroll sideways (when not wrapping)"),
+    ("z  Z", "wrap / cut the cursor line / all lines"),
+    ("← →  h l", "scroll cut lines sideways"),
+    ("drag", "select lines and copy them"),
     ("F", "graph of this file"),
     ("r", "reload"),
     ("q", "back"),

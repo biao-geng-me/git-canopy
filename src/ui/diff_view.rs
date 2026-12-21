@@ -19,10 +19,21 @@ pub enum Action {
     None,
     Close,
     Reload,
-    /// `z`: lines wrap now (or not); the app keeps the setting for the graph and later views.
+    /// `Z`: every line wraps now (or none); the app keeps the setting for the graph and later views.
     Wrap(bool),
+    /// A mouse drag selected body lines `lo..=hi`: copy them.
+    Copy(usize, usize),
     Help,
     Quit,
+}
+
+/// Where to land after a (re)load.
+struct Restore {
+    /// The entry: a file's path, or `None` for the overview.
+    file: Option<String>,
+    cur: usize,
+    /// The scroll position to keep, or `None` to place the cursor a third down the page.
+    scroll: Option<(usize, usize)>,
 }
 
 pub struct DiffView {
@@ -41,17 +52,28 @@ pub struct DiffView {
     /// The first line shown, and which of its rows when it wraps (`sub`).
     pub scroll: usize,
     pub sub: usize,
+    /// The body line under the cursor.
+    pub cur: usize,
+    /// A mouse drag's first line: lines from it to `cur` are selected.
+    pub mark: Option<usize>,
+    /// A drag is in progress (`moved`: it left its first line, or moved at all).
+    drag: Option<bool>,
     pub hscroll: usize,
-    /// Long lines wrap to the pane's width; else they are cut and `hscroll` pans.
+    /// Long lines wrap to the pane's width (`Z`); else they are cut and `hscroll` pans.
     pub wrap: bool,
+    /// Lines that do the opposite of `wrap` (`z`), by entry (path, `None` = overview) and line.
+    pub flipped: std::collections::HashSet<(Option<String>, usize)>,
+    /// Put the cursor a third down the page at the next render (it needs the page height).
+    pub place: bool,
     pub pane: Pane,
     /// Regions from the last render, for paging and mouse hit-testing.
     pub list_area: Rect,
     pub body_area: Rect,
+    /// The (line, row) on each body screen row at the last render.
+    pub shown: Vec<(usize, usize)>,
     /// The screen row of the file list entry under the mouse pointer (cleared by a key).
     pub hover: Option<u16>,
-    /// On reload: the entry to keep selected (path, or `None` for the overview) and its scroll.
-    restore: Option<(Option<String>, usize)>,
+    restore: Option<Restore>,
 }
 
 impl DiffView {
@@ -67,11 +89,17 @@ impl DiffView {
             list_offset: 0,
             scroll: 0,
             sub: 0,
+            cur: 0,
+            mark: None,
+            drag: None,
             hscroll: 0,
             wrap: true,
+            flipped: Default::default(),
+            place: false,
             pane: Pane::Files,
             list_area: Rect::default(),
             body_area: Rect::default(),
+            shown: Vec::new(),
             hover: None,
             restore: None,
         }
@@ -122,50 +150,66 @@ impl DiffView {
         matches!(self.target, diff::Target::Commit { .. })
     }
 
-    /// Land on `file` (`None` = overview) scrolled to line `scroll` once loaded, with the diff focused.
-    pub fn focus_on(&mut self, file: Option<String>, scroll: usize) {
-        self.restore = Some((file, scroll));
-        self.sub = 0;
+    /// The selected body lines (a drag's), else none.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        self.mark.map(|m| (m.min(self.cur), m.max(self.cur)))
+    }
+
+    /// Land on line `line` of `file` (`None` = overview) once loaded, with the diff focused and
+    /// the cursor a third down the page.
+    pub fn focus_on(&mut self, file: Option<String>, line: usize) {
+        self.restore = Some(Restore {
+            file,
+            cur: line,
+            scroll: None,
+        });
         self.pane = Pane::Body;
     }
 
     /// Mark the view as reloading under a new request id, remembering the current position.
     pub fn begin_reload(&mut self, id: u64) {
         self.id = id;
-        let key = self.selected_file().map(|f| f.path.clone());
-        self.restore = Some((key, self.scroll));
+        self.restore = Some(Restore {
+            file: self.selected_file().map(|f| f.path.clone()),
+            cur: self.cur,
+            scroll: Some((self.scroll, self.sub)),
+        });
     }
 
     pub fn loaded(&mut self, result: Result<DiffDoc, String>) {
         self.doc = Some(result);
+        self.mark = None;
         match self.restore.take() {
-            Some((key, scroll)) => {
-                let found = match &key {
+            Some(r) => {
+                let found = match &r.file {
                     None => Some(0),
                     Some(p) => self.files().iter().position(|f| &f.path == p).map(|i| i + 1),
                 };
                 match found {
                     Some(i) => {
                         self.sel = i;
-                        self.scroll = scroll;
+                        self.cur = r.cur;
+                        match r.scroll {
+                            Some((scroll, sub)) => (self.scroll, self.sub) = (scroll, sub),
+                            None => self.place = true,
+                        }
                     }
                     None => {
                         self.sel = self.sel.min(self.entries() - 1);
-                        self.scroll = 0;
-                        self.sub = 0;
+                        (self.scroll, self.sub, self.cur) = (0, 0, 0);
                     }
                 }
             }
             None => {
                 // Start on the first file; the overview is one step up.
                 self.sel = usize::from(self.has_files());
-                self.scroll = 0;
-                self.sub = 0;
+                (self.scroll, self.sub, self.cur) = (0, 0, 0);
             }
         }
         if !self.has_files() {
             self.pane = Pane::Body;
         }
+        self.cur = self.cur.min(self.body().len().saturating_sub(1));
         self.scroll_by(0);
     }
 
@@ -173,9 +217,9 @@ impl DiffView {
         let i = i.min(self.entries() - 1);
         if i != self.sel {
             self.sel = i;
-            self.scroll = 0;
-            self.sub = 0;
+            (self.scroll, self.sub, self.cur) = (0, 0, 0);
             self.hscroll = 0;
+            self.mark = None;
         }
     }
 
@@ -188,16 +232,25 @@ impl DiffView {
         (super::render::content(self.body_area).height as isize).max(1)
     }
 
-    /// The width lines wrap to, if they wrap.
+    /// The width lines wrap to when they wrap (`None`: too narrow to wrap anything).
     pub fn wrap_width(&self) -> Option<usize> {
         let w = super::render::content(self.body_area).width as usize;
-        (self.wrap && w >= super::inset::MIN_WRAP).then_some(w)
+        (w >= super::inset::MIN_WRAP).then_some(w)
+    }
+
+    fn entry_key(&self) -> Option<String> {
+        self.selected_file().map(|f| f.path.clone())
+    }
+
+    /// Whether body line `li` wraps: the view's setting, unless `z` flipped it.
+    pub fn line_wraps(&self, li: usize) -> bool {
+        self.wrap != self.flipped.contains(&(self.entry_key(), li))
     }
 
     /// Screen rows line `li` of the body takes.
-    fn rows(&self, li: usize) -> usize {
+    pub fn rows(&self, li: usize) -> usize {
         match (self.wrap_width(), self.body().get(li)) {
-            (Some(w), Some(l)) => super::inset::wrap_ranges(l, w).len(),
+            (Some(w), Some(l)) if self.line_wraps(li) => super::inset::wrap_ranges(l, w).len(),
             _ => 1,
         }
     }
@@ -250,16 +303,92 @@ impl DiffView {
         (self.scroll, self.sub) = (li, sub).min(self.max_pos());
     }
 
-    fn pan(&mut self, delta: isize) {
-        if !self.wrap {
-            self.hscroll = (self.hscroll as isize + delta).clamp(0, 10_000) as usize;
+    /// The first and last body lines with a row on screen.
+    fn visible(&self) -> (usize, usize) {
+        let n = self.body().len();
+        let mut left = self.page() as usize;
+        let mut li = self.scroll;
+        let mut sub = self.sub;
+        while li + 1 < n {
+            let rows = self.rows(li) - sub.min(self.rows(li) - 1);
+            if rows >= left {
+                break;
+            }
+            left -= rows;
+            li += 1;
+            sub = 0;
+        }
+        (self.scroll, li.min(n.saturating_sub(1)))
+    }
+
+    /// Scroll just enough to show the cursor line (its start, if it's taller than the page).
+    fn show_cursor(&mut self) {
+        if (self.cur, 0) < (self.scroll, self.sub) {
+            (self.scroll, self.sub) = (self.cur, 0);
+            return;
+        }
+        let page = self.page() as usize;
+        let mut rows = self.rows(self.scroll) - self.sub.min(self.rows(self.scroll) - 1);
+        for li in self.scroll + 1..=self.cur {
+            rows += self.rows(li);
+        }
+        if rows > page {
+            if self.rows(self.cur) >= page {
+                (self.scroll, self.sub) = (self.cur, 0);
+            } else {
+                self.scroll_by((rows - page) as isize);
+            }
         }
     }
 
+    /// Put the cursor line a third down the page (after landing from the graph).
+    pub fn place_cursor(&mut self) {
+        self.place = false;
+        (self.scroll, self.sub) = (self.cur, 0);
+        self.scroll_by(-(self.page() / 3));
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        let max = self.body().len().saturating_sub(1) as isize;
+        self.cur = (self.cur as isize).saturating_add(delta).clamp(0, max) as usize;
+        self.show_cursor();
+    }
+
+    /// Scroll by `delta` rows, taking the cursor along when it would leave the page; with
+    /// `to_end`, at the top or bottom already, the cursor goes to the first or last line.
+    fn page_by(&mut self, delta: isize, to_end: bool) {
+        let before = (self.scroll, self.sub);
+        self.scroll_by(delta);
+        if (self.scroll, self.sub) == before && to_end {
+            let last = self.body().len().saturating_sub(1);
+            self.cur = if delta > 0 { last } else { 0 };
+        } else {
+            let (first, last) = self.visible();
+            self.cur = self.cur.clamp(first, last);
+        }
+    }
+
+    fn pan(&mut self, delta: isize) {
+        self.hscroll = (self.hscroll as isize + delta).clamp(0, 10_000) as usize;
+    }
+
+    /// `z`: wrap the cursor line, or cut it, against the view's setting.
+    fn flip_line(&mut self) {
+        let key = (self.entry_key(), self.cur);
+        if !self.flipped.remove(&key) {
+            self.flipped.insert(key);
+        }
+        self.show_cursor();
+        self.scroll_by(0);
+    }
+
+    /// `Z`: every line wraps, or none (per-line flips are forgotten).
     fn toggle_wrap(&mut self) -> Action {
         self.wrap = !self.wrap;
+        self.flipped.clear();
         self.sub = 0;
         self.hscroll = 0;
+        self.show_cursor();
         self.scroll_by(0);
         Action::Wrap(self.wrap)
     }
@@ -268,6 +397,7 @@ impl DiffView {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let page = self.page();
         let in_list = self.pane == Pane::Files && self.has_files();
+        self.mark = None;
         match k.code {
             KeyCode::Char('c') if ctrl => return Action::Quit,
             KeyCode::Char('q') | KeyCode::Backspace => return Action::Close,
@@ -275,7 +405,8 @@ impl DiffView {
             KeyCode::Esc => return Action::Close,
             KeyCode::Char('?') => return Action::Help,
             KeyCode::Char('r') => return Action::Reload,
-            KeyCode::Char('z') => return self.toggle_wrap(),
+            KeyCode::Char('z') => self.flip_line(),
+            KeyCode::Char('Z') => return self.toggle_wrap(),
             KeyCode::Tab | KeyCode::BackTab if self.has_files() => {
                 self.pane = if self.pane == Pane::Files {
                     Pane::Body
@@ -288,16 +419,16 @@ impl DiffView {
             KeyCode::Up | KeyCode::Char('k') if in_list => self.select_by(-1),
             KeyCode::Home | KeyCode::Char('g') if in_list => self.select(0),
             KeyCode::End | KeyCode::Char('G') if in_list => self.select(usize::MAX),
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Enter => self.scroll_by(1),
-            KeyCode::Up | KeyCode::Char('k') => self.scroll_by(-1),
-            KeyCode::Home | KeyCode::Char('g') => self.scroll_by(isize::MIN),
-            KeyCode::End | KeyCode::Char('G') => self.scroll_by(isize::MAX),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Enter => self.move_cursor(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
+            KeyCode::Home | KeyCode::Char('g') => self.move_cursor(isize::MIN),
+            KeyCode::End | KeyCode::Char('G') => self.move_cursor(isize::MAX),
             KeyCode::Char('n') | KeyCode::Char(']') => self.select_by(1),
             KeyCode::Char('p') | KeyCode::Char('N') | KeyCode::Char('[') => self.select_by(-1),
-            KeyCode::Char('d') if ctrl => self.scroll_by(page / 2),
-            KeyCode::Char('u') if ctrl => self.scroll_by(-page / 2),
-            KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => self.scroll_by(page),
-            KeyCode::PageUp | KeyCode::Char('b') => self.scroll_by(-page),
+            KeyCode::Char('d') if ctrl => self.page_by(page / 2, true),
+            KeyCode::Char('u') if ctrl => self.page_by(-page / 2, true),
+            KeyCode::PageDown | KeyCode::Char(' ') | KeyCode::Char('f') => self.page_by(page, true),
+            KeyCode::PageUp | KeyCode::Char('b') => self.page_by(-page, true),
             KeyCode::Right | KeyCode::Char('l') => self.pan(8),
             KeyCode::Left | KeyCode::Char('h') => self.pan(-8),
             _ => {}
@@ -313,6 +444,17 @@ impl DiffView {
         (self.has_files() && a.contains(pos) && pos.y >= first && pos.y < first + entries).then_some(pos.y)
     }
 
+    /// The body line on screen row `y` (rows past the end: the last line shown; above or below
+    /// the body: `None`).
+    fn line_at(&self, y: u16) -> Option<usize> {
+        let a = super::render::content(self.body_area);
+        if y < a.y || y >= a.y + a.height {
+            return None;
+        }
+        let i = (y - a.y) as usize;
+        self.shown.get(i).or(self.shown.last()).map(|&(li, _)| li)
+    }
+
     pub fn on_mouse(&mut self, m: MouseEvent) -> Action {
         let pos = Position::new(m.column, m.row);
         self.hover = self.hover_at(pos);
@@ -320,17 +462,50 @@ impl DiffView {
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) if over_list => {
                 self.pane = Pane::Files;
+                self.mark = None;
                 let a = super::render::content(self.list_area);
                 let row = (m.row.saturating_sub(a.y) as usize).checked_sub(self.header_rows());
                 if let Some(row) = row.filter(|_| a.contains(pos)) {
                     self.select(self.list_offset + row);
                 }
             }
-            MouseEventKind::Down(MouseButton::Left) if self.body_area.contains(pos) => self.pane = Pane::Body,
+            MouseEventKind::Down(MouseButton::Left) if self.body_area.contains(pos) => {
+                self.pane = Pane::Body;
+                self.mark = None;
+                if let Some(li) = self.line_at(m.row) {
+                    self.cur = li;
+                    self.mark = Some(li);
+                    self.drag = Some(false);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.drag.is_some() => {
+                // Past the top or bottom of the body: scroll a row and extend to the edge.
+                let a = super::render::content(self.body_area);
+                let li = if m.row < a.y {
+                    self.scroll_by(-1);
+                    Some(self.scroll)
+                } else if m.row >= a.y + a.height {
+                    self.scroll_by(1);
+                    Some(self.visible().1)
+                } else {
+                    self.line_at(m.row)
+                };
+                if let Some(li) = li {
+                    self.cur = li;
+                    self.drag = Some(true);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.drag.is_some() => {
+                let moved = self.drag.take() == Some(true);
+                match self.selection() {
+                    Some((lo, hi)) if moved => return Action::Copy(lo, hi),
+                    _ => self.mark = None,
+                }
+            }
             MouseEventKind::ScrollDown if over_list => self.select_by(1),
             MouseEventKind::ScrollUp if over_list => self.select_by(-1),
-            MouseEventKind::ScrollDown => self.scroll_by(3),
-            MouseEventKind::ScrollUp => self.scroll_by(-3),
+            MouseEventKind::ScrollDown => self.page_by(3, false),
+            MouseEventKind::ScrollUp => self.page_by(-3, false),
             MouseEventKind::ScrollRight => self.pan(8),
             MouseEventKind::ScrollLeft => self.pan(-8),
             _ => {}
@@ -391,9 +566,9 @@ mod tests {
         v.on_key(key(KeyCode::Enter));
         assert_eq!(v.pane, Pane::Body);
         v.on_key(key(KeyCode::Char('j')));
-        assert_eq!((v.sel, v.scroll), (1, 1));
+        assert_eq!((v.sel, v.cur, v.scroll), (1, 1, 0));
         v.on_key(key(KeyCode::Char('G')));
-        assert_eq!(v.scroll, 40);
+        assert_eq!((v.cur, v.scroll), (49, 40));
         assert_eq!(v.on_key(key(KeyCode::Esc)), Action::None);
         assert_eq!(v.pane, Pane::Files);
         assert_eq!(v.on_key(key(KeyCode::Esc)), Action::Close);
@@ -436,30 +611,77 @@ mod tests {
         let mut seen = Vec::new();
         for _ in 0..5 {
             seen.push((v.scroll, v.sub));
-            v.on_key(key(KeyCode::Char('j')));
+            v.scroll_by(1);
         }
         assert_eq!(seen, [(0, 0), (1, 0), (1, 1), (1, 2), (2, 0)]);
-        v.on_key(key(KeyCode::Char('k')));
-        v.on_key(key(KeyCode::Char('k')));
-        assert_eq!((v.scroll, v.sub), (1, 2));
         // 52 rows, 10 per page: the last page starts 42 rows down, line 40.
         v.on_key(key(KeyCode::Char('G')));
-        assert_eq!((v.scroll, v.sub), (40, 0));
+        assert_eq!((v.cur, v.scroll, v.sub), (49, 40, 0));
         v.on_key(key(KeyCode::Char('g')));
-        assert_eq!((v.scroll, v.sub), (0, 0));
+        assert_eq!((v.cur, v.scroll, v.sub), (0, 0, 0));
+        // Lines 0..=9 take 12 rows: the cursor on line 9 scrolls two rows.
+        for _ in 0..9 {
+            v.on_key(key(KeyCode::Char('j')));
+        }
+        assert_eq!((v.cur, v.scroll, v.sub), (9, 1, 1));
 
-        // Without wrapping a line is one row, and ← → pan.
+        // z cuts the cursor line only; Z flips everything and forgets the flips.
+        v.on_key(key(KeyCode::Char('g')));
         v.on_key(key(KeyCode::Char('j')));
-        v.on_key(key(KeyCode::Char('j')));
-        assert_eq!(v.on_key(key(KeyCode::Char('z'))), Action::Wrap(false));
-        assert_eq!((v.scroll, v.sub), (1, 0));
-        v.on_key(key(KeyCode::Char('j')));
-        assert_eq!((v.scroll, v.sub), (2, 0));
+        assert_eq!(v.rows(1), 3);
+        assert_eq!(v.on_key(key(KeyCode::Char('z'))), Action::None);
+        assert_eq!(v.rows(1), 1);
         v.on_key(key(KeyCode::Right));
-        assert_eq!(v.hscroll, 8);
-        assert_eq!(v.on_key(key(KeyCode::Char('z'))), Action::Wrap(true));
-        assert_eq!(v.hscroll, 0);
-        v.on_key(key(KeyCode::Right));
-        assert_eq!(v.hscroll, 0, "no panning while wrapping");
+        assert_eq!(v.hscroll, 8, "cut lines pan");
+        assert_eq!(v.on_key(key(KeyCode::Char('Z'))), Action::Wrap(false));
+        assert_eq!((v.rows(1), v.hscroll), (1, 0));
+        v.on_key(key(KeyCode::Char('z')));
+        assert_eq!(v.rows(1), 3, "wrapped against the setting");
+        assert_eq!(v.on_key(key(KeyCode::Char('Z'))), Action::Wrap(true));
+        assert!(v.flipped.is_empty());
+    }
+
+    #[test]
+    fn lands_on_a_line_and_drags_to_copy() {
+        let mut v = view();
+        v.focus_on(Some("a".into()), 30);
+        v.loaded(Ok(DiffDoc {
+            columns: Vec::new(),
+            overview: vec![],
+            files: vec![file("a", 50)],
+        }));
+        assert!(v.place);
+        v.place_cursor();
+        assert_eq!((v.cur, v.scroll), (30, 27), "a third down a 10-row page");
+
+        // Body rows are screen rows 1..=10 (under the title rule).
+        v.shown = (27..37).map(|li| (li, 0)).collect();
+        let mouse = |kind, row| MouseEvent {
+            kind,
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        // A click only moves the cursor.
+        assert_eq!(
+            v.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2)),
+            Action::None
+        );
+        assert_eq!(
+            v.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2)),
+            Action::None
+        );
+        assert_eq!((v.cur, v.mark), (28, None));
+        // A drag selects whole lines and copies them on release; any key clears the selection.
+        v.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5));
+        v.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 3));
+        assert_eq!(v.selection(), Some((29, 31)));
+        assert_eq!(
+            v.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 3)),
+            Action::Copy(29, 31)
+        );
+        assert_eq!(v.selection(), Some((29, 31)), "stays shown");
+        v.on_key(key(KeyCode::Char('j')));
+        assert_eq!(v.selection(), None);
     }
 }

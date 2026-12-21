@@ -258,6 +258,14 @@ impl App {
             (_, None) => deliver(Err("its repository is no longer watched".into())),
         }
     }
+
+    /// Copy text already at hand (a mouse selection) in the background.
+    pub(super) fn copy_text(&mut self, what: String, text: String) {
+        let (tx, methods) = (self.tx.clone(), self.clipboard.clone());
+        spawn_named("canopy-copy", move || {
+            let _ = tx.send(delivered(&what, Ok(text), &methods));
+        });
+    }
 }
 
 /// Put `text` on the clipboard (or hand back the OSC 52 sequence for the UI to write); the

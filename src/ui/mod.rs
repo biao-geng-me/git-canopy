@@ -11,7 +11,7 @@ mod inset;
 mod render;
 mod term;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::stdout;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -254,6 +254,14 @@ struct Click {
     toggled: Option<(Focus, usize)>,
 }
 
+/// A left button held down in the graph: a click (toggles on release when it was on the
+/// selected line) or, once it moves to another line, a drag selecting lines.
+struct Drag {
+    anchor: usize,
+    moved: bool,
+    toggle: bool,
+}
+
 pub struct App {
     pub snap: Arc<Snapshot>,
     pub interval_ms: u128,
@@ -294,8 +302,10 @@ pub struct App {
     pub areas: Areas,
     /// Graph width the open rows' text was wrapped for.
     pub wrap_width: usize,
-    /// Long diff lines wrap (graph insets and the diff view); else they are cut / panned (`z`).
+    /// Long diff lines wrap (graph insets and the diff view); else they are cut / panned (`Z`).
     pub wrap: bool,
+    /// Inset diff lines that do the opposite of `wrap` (`z`): (doc, file path, line).
+    pub wrap_flips: HashSet<(Key, String, usize)>,
     /// Clickable fields of the visible worktree rows, by worktree-list row (from the last render).
     pub wt_fields: HashMap<usize, WtFields>,
     pub shell: Option<Shell>,
@@ -329,6 +339,9 @@ pub struct App {
     next_id: u64,
     tx: Sender<UiMsg>,
     last_click: Option<Click>,
+    drag: Option<Drag>,
+    /// Graph lines a drag selected (and copied), shown until the next key or click.
+    pub graph_selection: Option<(usize, usize)>,
     /// The mouse pointer's panel and screen row, for the hover highlight (cleared by a key).
     pub hover: Option<(Focus, u16)>,
     /// Whether the last handled message changed anything on screen.
@@ -595,6 +608,7 @@ impl App {
             areas: Areas::default(),
             wrap_width: 0,
             wrap: true,
+            wrap_flips: HashSet::new(),
             wt_fields: HashMap::new(),
             shell: None,
             shell_focus: false,
@@ -614,6 +628,8 @@ impl App {
             next_id: 0,
             tx,
             last_click: None,
+            drag: None,
+            graph_selection: None,
             hover: None,
             redraw: true,
         }
@@ -1718,7 +1734,14 @@ impl App {
                     target: self.target(f, row)?,
                     subject_lines: text.as_ref().map_or(1, |t| t.subject.len().max(1)),
                     message_lines: text.as_ref().and_then(|t| t.message.as_ref().map(Vec::len)),
-                    diff_width: text.as_ref().filter(|_| self.wrap).map(|t| t.diff),
+                    diff_width: text.as_ref().map(|t| t.diff),
+                    wrap: self.wrap,
+                    flipped: self
+                        .wrap_flips
+                        .iter()
+                        .filter(|(k, ..)| Some(k) == self.target(f, row).as_ref())
+                        .map(|(_, p, l)| (p.clone(), *l))
+                        .collect(),
                 };
                 if let Some(t) = text {
                     texts.insert(row, t);
@@ -1746,12 +1769,43 @@ impl App {
         }
     }
 
-    /// `z`: wrap long diff lines, or cut them (the diff view pans then); keeps the graph cursor.
+    /// `Z`: wrap long diff lines, or cut them (the diff view pans then); forgets the per-line
+    /// flips, keeps the graph cursor.
     fn set_wrap(&mut self, wrap: bool) {
         self.wrap = wrap;
+        self.wrap_flips.clear();
         let id = self.line_id(Focus::Graph);
         self.rebuild();
         self.relocate(Focus::Graph, id);
+    }
+
+    /// Whether inset diff line `li` of file `fi` under graph row `r` wraps.
+    pub(super) fn inset_line_wraps(&self, r: usize, fi: usize, li: usize) -> bool {
+        let flipped = match (self.target(Focus::Graph, r), self.file_path(Focus::Graph, r, fi)) {
+            (Some(k), Some(p)) => self.wrap_flips.contains(&(k, p, li)),
+            _ => false,
+        };
+        self.wrap != flipped
+    }
+
+    /// `z` in the graph: wrap the diff line under the cursor, or cut it, against the setting.
+    fn flip_inset_line(&mut self) {
+        let f = Focus::Graph;
+        let line = self.graph.lines.get(self.graph.pos.sel).copied();
+        let Some(VLine::Inset(r, Item::Diff(fi, li, _))) = line else {
+            self.notice = Some("z wraps the diff line under the cursor (Z: all lines)".into());
+            return;
+        };
+        let (Some(k), Some(p)) = (self.target(f, r), self.file_path(f, r, fi)) else {
+            return;
+        };
+        let key = (k, p, li);
+        if !self.wrap_flips.remove(&key) {
+            self.wrap_flips.insert(key);
+        }
+        let id = self.line_id(f);
+        self.rebuild();
+        self.relocate(f, id);
     }
 
     /// Esc: fold the expansion around the cursor (back to its row), or every expansion.
@@ -2406,6 +2460,7 @@ impl App {
     fn on_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         self.notice = None;
+        self.graph_selection = None;
         if self.shell_focus
             && let Some(shell) = self.shell.as_mut()
         {
@@ -2486,7 +2541,8 @@ impl App {
                     self.open_overlaps(wi);
                 }
             }
-            KeyCode::Char('z') => self.set_wrap(!self.wrap),
+            KeyCode::Char('z') if f == Focus::Graph => self.flip_inset_line(),
+            KeyCode::Char('Z') => self.set_wrap(!self.wrap),
             KeyCode::Char('v') => {
                 self.layout = match self.layout {
                     LayoutMode::Stacked => LayoutMode::Side,
@@ -3188,6 +3244,13 @@ impl App {
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.shell_focus = false;
             self.notice = None;
+            self.graph_selection = None;
+        }
+        // A drag goes on (and ends) wherever the pointer is.
+        match m.kind {
+            MouseEventKind::Drag(MouseButton::Left) if self.drag.is_some() => return self.drag_to(m.row),
+            MouseEventKind::Up(MouseButton::Left) => return self.drag_end(),
+            _ => {}
         }
         let hit = [
             (Focus::Worktrees, self.areas.worktrees),
@@ -3235,6 +3298,19 @@ impl App {
                         Some(WtField::Overlap(wi)) => self.open_overlaps(wi),
                         None => self.open_full(f, idx),
                     }
+                } else if f == Focus::Graph {
+                    // Toggled on release, unless the button moves to another line (a drag).
+                    self.drag = Some(Drag {
+                        anchor: idx,
+                        moved: false,
+                        toggle: selected,
+                    });
+                    self.last_click = Some(Click {
+                        at: now,
+                        panel: f,
+                        line: idx,
+                        toggled: None,
+                    });
                 } else {
                     let toggled = if !selected {
                         None
@@ -3266,6 +3342,88 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The button moved to screen row `y` while held in the graph: select from the line it
+    /// went down on to the one under it, scrolling a line when past the top or bottom.
+    fn drag_to(&mut self, y: u16) {
+        let inner = render::content(self.areas.graph);
+        let n = self.graph.lines.len();
+        if n == 0 || inner.height == 0 {
+            return;
+        }
+        let h = inner.height as usize;
+        let pos = &mut self.graph.pos;
+        let idx = if y < inner.y {
+            pos.scroll_by(-1, n, h);
+            pos.offset
+        } else if y >= inner.y + inner.height {
+            pos.scroll_by(1, n, h);
+            pos.offset + h - 1
+        } else {
+            pos.offset + (y - inner.y) as usize
+        }
+        .min(n - 1);
+        let Some(d) = self.drag.as_mut() else { return };
+        if idx == d.anchor && !d.moved {
+            return;
+        }
+        d.moved = true;
+        let anchor = d.anchor;
+        self.graph.pos.sel = idx;
+        self.graph.pos.follow = false;
+        self.graph_selection = Some((anchor.min(idx), anchor.max(idx)));
+    }
+
+    /// The button came up: copy a drag's lines, or finish a click (toggle the selected line).
+    fn drag_end(&mut self) {
+        let Some(d) = self.drag.take() else { return };
+        if d.moved {
+            if let Some((lo, hi)) = self.graph_selection {
+                let text: Vec<String> = (lo..=hi).filter_map(|i| self.graph_line_text(i)).collect();
+                if !text.is_empty() {
+                    self.copy_text("selection".into(), text.join("\n"));
+                }
+            }
+        } else if d.toggle
+            && self.toggle_at(Focus::Graph, d.anchor)
+            && let Some(c) = self.last_click.as_mut().filter(|c| c.line == d.anchor)
+        {
+            c.toggled = Some((Focus::Graph, d.anchor));
+        }
+    }
+
+    /// The text of graph line `i` for copying, without lanes or wrapping: a commit's short sha
+    /// and subject, a `◌` row's worktree, the message, a file's path, a diff line as is
+    /// (once, however many rows it wraps to).
+    fn graph_line_text(&self, i: usize) -> Option<String> {
+        let f = Focus::Graph;
+        let line = *self.graph.lines.get(i)?;
+        let g = &self.snap.graph;
+        match line {
+            VLine::Row(r) => match g.rows.get(r)?.kind {
+                crate::graph::RowKind::Commit(ci) => {
+                    let c = &g.commits[ci];
+                    Some(format!("{} {}", &c.id[..c.id.len().min(7)], c.subject))
+                }
+                crate::graph::RowKind::Uncommitted(wi) => {
+                    Some(format!("[{}] uncommitted changes", self.snap.worktrees.get(wi)?.name))
+                }
+            },
+            VLine::Inset(r, item) => {
+                let doc = self.row_doc(f, r);
+                let file = |fi: usize| doc.and_then(|e| e.ok()).and_then(|d| d.files.get(fi));
+                match item {
+                    Item::Message(m) => match self.graph.texts.get(&r).and_then(|t| t.message.as_ref()) {
+                        Some(wrapped) => wrapped.get(m).cloned(),
+                        None => doc?.message.get(m).cloned(),
+                    },
+                    Item::File(fi) => Some(file(fi)?.path.clone()),
+                    Item::Diff(fi, li, 0) => file(fi)?.lines.get(li).cloned(),
+                    _ => None,
+                }
+            }
         }
     }
 
@@ -3302,15 +3460,15 @@ impl App {
             }
             Key::Repo(..) => return,
         };
-        // Where to land: (file, scroll) within the doc.
+        // Where to land: (file, line) within the doc.
         let focus = match l {
             VLine::Row(_) => None,
             VLine::Inset(_, Item::Subject(_) | Item::Message(_)) => Some((None, 0)),
             VLine::Inset(_, Item::File(fi)) => self.file_path(f, r, fi).map(|p| (Some(p), 0)),
-            VLine::Inset(_, Item::Diff(fi, li, _)) => self.file_path(f, r, fi).map(|p| (Some(p), li.saturating_sub(3))),
+            VLine::Inset(_, Item::Diff(fi, li, _)) => self.file_path(f, r, fi).map(|p| (Some(p), li)),
             VLine::Inset(_, Item::More(fi, _)) => self.row_doc(f, r).and_then(|e| {
                 let file = e.ok()?.files.get(fi)?;
-                Some((Some(file.path.clone()), inset::diff_start(file) + inset::MAX_INLINE - 3))
+                Some((Some(file.path.clone()), inset::diff_start(file) + inset::MAX_INLINE))
             }),
             VLine::Inset(_, _) => None,
         };
@@ -3381,6 +3539,11 @@ impl App {
             Action::Close => self.diff = None,
             Action::Reload => self.reload_diff(),
             Action::Wrap(wrap) => self.set_wrap(wrap),
+            Action::Copy(lo, hi) => {
+                let Some(d) = &self.diff else { return };
+                let text = d.body().get(lo..=hi).unwrap_or_default().join("\n");
+                self.copy_text("selection".into(), text);
+            }
             Action::Help => {
                 self.help = true;
                 self.help_scroll = 0;
@@ -3981,6 +4144,116 @@ mod tests {
         assert!(log.contains(r#"{"Unwatch":{"repo":0}}"#), "{log}");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inset_lines_flip_wrap_and_drag_copies() {
+        let mut app = test_app();
+        app.clipboard = Vec::new(); // never touch the real clipboard
+        app.add_repo(paths("a"), false);
+        let id = "c".repeat(40);
+        let commits = Arc::new(vec![crate::git::log::Commit {
+            id: id.clone(),
+            parents: vec![],
+            author: "a".into(),
+            time: 0,
+            subject: "add notes".into(),
+        }]);
+        let graph = crate::graph::Graph::build(&commits, &[], &[], None, false);
+        app.on_repo_snapshot(
+            0,
+            Arc::new(Snapshot {
+                graph: Arc::new(graph),
+                ..Default::default()
+            }),
+        );
+        let long = format!("+{}", "word ".repeat(40));
+        let mut entry = Entry::default();
+        entry.set(Ok(crate::diff::DiffDoc {
+            columns: Vec::new(),
+            overview: vec![],
+            files: vec![crate::diff::FileDiff {
+                path: "notes.md".into(),
+                status: 'A',
+                adds: 2,
+                dels: 0,
+                lines: vec!["@@ -0,0 +1,2 @@".into(), long.clone(), "+short".into()],
+                cells: Vec::new(),
+            }],
+        }));
+        let key = Key::Commit(id);
+        app.docs.insert(key.clone(), entry);
+        app.graph.exp.open(&key);
+        app.graph.exp.toggle_file(&key, "notes.md");
+        app.set_wrap_width(60);
+        let diff_rows = |app: &App| {
+            app.graph
+                .lines
+                .iter()
+                .filter(|l| matches!(l, VLine::Inset(_, Item::Diff(..))))
+                .count()
+        };
+        let wrapped = diff_rows(&app);
+        assert!(wrapped > 4, "the long line wraps: {wrapped} rows");
+
+        // z on the long line cuts it; z again wraps it; Z cuts everything.
+        let long_at = |app: &App| {
+            app.graph
+                .lines
+                .iter()
+                .position(|l| *l == VLine::Inset(0, Item::Diff(0, 1, 0)))
+                .unwrap()
+        };
+        app.set_cursor(Focus::Graph, long_at(&app));
+        let key_ev = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        app.on_key(key_ev('z'));
+        assert_eq!(diff_rows(&app), 3);
+        assert_eq!(app.graph.lines[app.graph.pos.sel], VLine::Inset(0, Item::Diff(0, 1, 0)));
+        app.on_key(key_ev('z'));
+        assert_eq!(diff_rows(&app), wrapped);
+        app.on_key(key_ev('Z'));
+        assert_eq!((diff_rows(&app), app.wrap), (3, false));
+        app.on_key(key_ev('Z'));
+        assert_eq!(diff_rows(&app), wrapped);
+
+        // A drag from the commit row to the long line's last row selects those lines; the copy
+        // has each line once, without lanes.
+        app.areas.graph = Rect::new(0, 0, 60, 30);
+        let first = render::content(app.areas.graph).y;
+        let mouse = |kind, row| MouseEvent {
+            kind,
+            column: 3,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let end = long_at(&app) + wrapped - 3; // the long line's last row
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), first));
+        app.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), first + end as u16));
+        assert_eq!(app.graph_selection, Some((0, end)));
+        let text: Vec<String> = (0..=end).filter_map(|i| app.graph_line_text(i)).collect();
+        assert_eq!(
+            text,
+            [
+                format!("{} add notes", "c".repeat(7)),
+                "notes.md".into(),
+                "@@ -0,0 +1,2 @@".into(),
+                long
+            ]
+        );
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), first + end as u16));
+        assert!(app.drag.is_none());
+        assert_eq!(app.graph_selection, Some((0, end)), "shown until the next key");
+        app.on_key(key_ev('j'));
+        assert_eq!(app.graph_selection, None);
+
+        // A click on the selected line toggles it on release, not on press.
+        app.set_cursor(Focus::Graph, 0);
+        app.focus = Focus::Graph;
+        app.last_click = None;
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), first));
+        assert!(app.graph.exp.is_open(&key));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), first));
+        assert!(!app.graph.exp.is_open(&key));
     }
 
     #[test]

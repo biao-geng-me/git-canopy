@@ -176,8 +176,18 @@ pub struct Open {
     pub subject_lines: usize,
     /// Lines the wrapped message body takes; `None` = one per message line.
     pub message_lines: Option<usize>,
-    /// Columns for a diff line when diffs wrap (`None`: one row per line, cut at the edge).
+    /// Columns for a diff line (`None`: unknown yet, one row per line).
     pub diff_width: Option<usize>,
+    /// Whether diff lines wrap, and the lines (path, line) that do the opposite (`z`).
+    pub wrap: bool,
+    pub flipped: Vec<(String, usize)>,
+}
+
+impl Open {
+    /// Whether line `li` of file `path` wraps.
+    pub fn wraps(&self, path: &str, li: usize) -> bool {
+        self.wrap != self.flipped.iter().any(|(p, l)| p == path && *l == li)
+    }
 }
 
 /// The visual lines of a panel with `n` base rows and the given open rows.
@@ -221,7 +231,10 @@ fn inset_lines(open: &Open, entry: Option<&Entry>, exp: &Expansion, out: &mut Ve
             let start = diff_start(f);
             let end = f.lines.len().min(start + MAX_INLINE);
             for li in start..end {
-                let rows = open.diff_width.map_or(1, |w| wrap_ranges(&f.lines[li], w).len());
+                let rows = match open.diff_width {
+                    Some(w) if open.wraps(&f.path, li) => wrap_ranges(&f.lines[li], w).len(),
+                    _ => 1,
+                };
                 out.extend((0..rows).map(|k| item(Item::Diff(fi, li, k))));
             }
             if f.lines.len() > end {
@@ -381,6 +394,8 @@ mod tests {
             subject_lines: 1,
             message_lines: None,
             diff_width: None,
+            wrap: true,
+            flipped: Vec::new(),
         };
         let lines = build(3, &[open(1, k.clone())], &exp, &docs);
         assert_eq!(lines[0], VLine::Row(0));
@@ -459,6 +474,8 @@ mod tests {
             subject_lines: 1,
             message_lines: None,
             diff_width,
+            wrap: true,
+            flipped: Vec::new(),
         };
         let diff_rows = |o: Open| {
             build(1, &[o], &exp, &docs)
@@ -469,6 +486,19 @@ mod tests {
         assert_eq!(diff_rows(open(None)), 3); // @@, two lines
         // The long line takes 4 rows, the hunk header 2.
         assert_eq!(diff_rows(open(Some(10))), 7);
+        // Flipped (z): the long line is cut.
+        let flipped = Open {
+            flipped: vec![("a".into(), 2)],
+            ..open(Some(10))
+        };
+        assert_eq!(diff_rows(flipped), 4);
+        assert_eq!(
+            diff_rows(Open {
+                wrap: false,
+                ..open(Some(10))
+            }),
+            3
+        );
     }
 
     #[test]
