@@ -4,6 +4,7 @@
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 
+use super::select::{self, Point, RowText, Selection};
 use crate::diff::{self, DiffDoc, FileDiff};
 use crate::git::status::Status;
 
@@ -21,8 +22,8 @@ pub enum Action {
     Reload,
     /// `Z`: every line wraps now (or none); the app keeps the setting for the graph and later views.
     Wrap(bool),
-    /// A mouse drag selected body lines `lo..=hi`: copy them.
-    Copy(usize, usize),
+    /// A mouse drag selected text (`DiffView::selected_text`): copy it.
+    Copy,
     Help,
     Quit,
 }
@@ -54,9 +55,9 @@ pub struct DiffView {
     pub sub: usize,
     /// The body line under the cursor.
     pub cur: usize,
-    /// A mouse drag's first line: lines from it to `cur` are selected.
-    pub mark: Option<usize>,
-    /// A drag is in progress (`moved`: it left its first line, or moved at all).
+    /// Text a mouse drag selected, shown until the next key or click.
+    pub selection: Option<Selection>,
+    /// A drag is in progress (`moved`: it left the cell it started on).
     drag: Option<bool>,
     pub hscroll: usize,
     /// Long lines wrap to the pane's width (`Z`); else they are cut and `hscroll` pans.
@@ -90,7 +91,7 @@ impl DiffView {
             scroll: 0,
             sub: 0,
             cur: 0,
-            mark: None,
+            selection: None,
             drag: None,
             hscroll: 0,
             wrap: true,
@@ -150,9 +151,49 @@ impl DiffView {
         matches!(self.target, diff::Target::Commit { .. })
     }
 
-    /// The selected body lines (a drag's), else none.
-    pub fn selection(&self) -> Option<(usize, usize)> {
-        self.mark.map(|m| (m.min(self.cur), m.max(self.cur)))
+    /// Row `k` of body line `li` as drawn: a wrapped row's slice of the line (continuation
+    /// rows behind a blank +/- column), else the whole line, panned by `hscroll`.
+    pub fn row_text(&self, li: usize, k: usize) -> Option<RowText> {
+        let line = self.body().get(li)?;
+        match self.wrap_width() {
+            Some(w) if self.line_wraps(li) && self.rows(li) > 1 => {
+                let range = super::inset::wrap_ranges(line, w).into_iter().nth(k)?;
+                Some(RowText {
+                    text: line[range].to_string(),
+                    x0: isize::from(k > 0),
+                    joins: k > 0,
+                })
+            }
+            // Wrapping lines don't pan (the ones that fit have nothing to pan to).
+            _ => (k == 0).then(|| RowText {
+                text: line.clone(),
+                x0: if self.line_wraps(li) {
+                    0
+                } else {
+                    -(self.hscroll as isize)
+                },
+                joins: false,
+            }),
+        }
+    }
+
+    /// The row after row `k` of line `li`.
+    fn next_row(&self, (li, k): select::Key) -> select::Key {
+        if k + 1 < self.rows(li) {
+            (li, k + 1)
+        } else {
+            (li + 1, 0)
+        }
+    }
+
+    /// The text a drag selected: diff lines raw, wrapped rows joined back.
+    pub fn selected_text(&self) -> Option<String> {
+        let sel = self.selection?;
+        Some(select::text(
+            &sel,
+            |(li, k)| self.row_text(li, k),
+            |key| self.next_row(key),
+        ))
     }
 
     /// Land on line `line` of `file` (`None` = overview) once loaded, with the diff focused and
@@ -178,7 +219,7 @@ impl DiffView {
 
     pub fn loaded(&mut self, result: Result<DiffDoc, String>) {
         self.doc = Some(result);
-        self.mark = None;
+        self.selection = None;
         match self.restore.take() {
             Some(r) => {
                 let found = match &r.file {
@@ -219,7 +260,7 @@ impl DiffView {
             self.sel = i;
             (self.scroll, self.sub, self.cur) = (0, 0, 0);
             self.hscroll = 0;
-            self.mark = None;
+            self.selection = None;
         }
     }
 
@@ -397,7 +438,7 @@ impl DiffView {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let page = self.page();
         let in_list = self.pane == Pane::Files && self.has_files();
-        self.mark = None;
+        self.selection = None;
         match k.code {
             KeyCode::Char('c') if ctrl => return Action::Quit,
             KeyCode::Char('q') | KeyCode::Backspace => return Action::Close,
@@ -444,15 +485,21 @@ impl DiffView {
         (self.has_files() && a.contains(pos) && pos.y >= first && pos.y < first + entries).then_some(pos.y)
     }
 
-    /// The body line on screen row `y` (rows past the end: the last line shown; above or below
-    /// the body: `None`).
-    fn line_at(&self, y: u16) -> Option<usize> {
+    /// The point of the body at screen position (`x`, `y`) (rows past the end: the end of the
+    /// last row shown; above or below the body: `None`).
+    fn point_at(&self, x: u16, y: u16) -> Option<Point> {
         let a = super::render::content(self.body_area);
         if y < a.y || y >= a.y + a.height {
             return None;
         }
         let i = (y - a.y) as usize;
-        self.shown.get(i).or(self.shown.last()).map(|&(li, _)| li)
+        let past = i >= self.shown.len();
+        let &(li, k) = self.shown.get(i).or(self.shown.last())?;
+        let col = match self.row_text(li, k) {
+            Some(r) if !past => r.col_at(x.saturating_sub(a.x)),
+            _ => select::END,
+        };
+        Some(Point { key: (li, k), col })
     }
 
     pub fn on_mouse(&mut self, m: MouseEvent) -> Action {
@@ -462,7 +509,7 @@ impl DiffView {
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) if over_list => {
                 self.pane = Pane::Files;
-                self.mark = None;
+                self.selection = None;
                 let a = super::render::content(self.list_area);
                 let row = (m.row.saturating_sub(a.y) as usize).checked_sub(self.header_rows());
                 if let Some(row) = row.filter(|_| a.contains(pos)) {
@@ -471,36 +518,45 @@ impl DiffView {
             }
             MouseEventKind::Down(MouseButton::Left) if self.body_area.contains(pos) => {
                 self.pane = Pane::Body;
-                self.mark = None;
-                if let Some(li) = self.line_at(m.row) {
-                    self.cur = li;
-                    self.mark = Some(li);
+                self.selection = None;
+                if let Some(p) = self.point_at(m.column, m.row) {
+                    self.cur = p.key.0;
+                    self.selection = Some(Selection { anchor: p, head: p });
                     self.drag = Some(false);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.drag.is_some() => {
                 // Past the top or bottom of the body: scroll a row and extend to the edge.
                 let a = super::render::content(self.body_area);
-                let li = if m.row < a.y {
+                let p = if m.row < a.y {
                     self.scroll_by(-1);
-                    Some(self.scroll)
+                    Some(Point {
+                        key: (self.scroll, self.sub),
+                        col: 0,
+                    })
                 } else if m.row >= a.y + a.height {
                     self.scroll_by(1);
-                    Some(self.visible().1)
+                    let li = self.visible().1;
+                    Some(Point {
+                        key: (li, self.rows(li) - 1),
+                        col: select::END,
+                    })
                 } else {
-                    self.line_at(m.row)
+                    self.point_at(m.column, m.row)
                 };
-                if let Some(li) = li {
-                    self.cur = li;
+                if let (Some(p), Some(sel)) = (p, self.selection.as_mut())
+                    && p != sel.head
+                {
+                    sel.head = p;
+                    self.cur = p.key.0;
                     self.drag = Some(true);
                 }
             }
             MouseEventKind::Up(MouseButton::Left) if self.drag.is_some() => {
-                let moved = self.drag.take() == Some(true);
-                match self.selection() {
-                    Some((lo, hi)) if moved => return Action::Copy(lo, hi),
-                    _ => self.mark = None,
+                if self.drag.take() == Some(true) && self.selection.is_some() {
+                    return Action::Copy;
                 }
+                self.selection = None;
             }
             MouseEventKind::ScrollDown if over_list => self.select_by(1),
             MouseEventKind::ScrollUp if over_list => self.select_by(-1),
@@ -654,34 +710,31 @@ mod tests {
         v.place_cursor();
         assert_eq!((v.cur, v.scroll), (30, 27), "a third down a 10-row page");
 
-        // Body rows are screen rows 1..=10 (under the title rule).
+        // Body rows are screen rows 1..=10 (under the title rule), text from column 0.
         v.shown = (27..37).map(|li| (li, 0)).collect();
-        let mouse = |kind, row| MouseEvent {
+        let mouse = |kind, column, row| MouseEvent {
             kind,
-            column: 5,
+            column,
             row,
             modifiers: KeyModifiers::NONE,
         };
+        let down = MouseEventKind::Down(MouseButton::Left);
+        let drag = MouseEventKind::Drag(MouseButton::Left);
+        let up = MouseEventKind::Up(MouseButton::Left);
         // A click only moves the cursor.
-        assert_eq!(
-            v.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2)),
-            Action::None
-        );
-        assert_eq!(
-            v.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 2)),
-            Action::None
-        );
-        assert_eq!((v.cur, v.mark), (28, None));
-        // A drag selects whole lines and copies them on release; any key clears the selection.
-        v.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 5));
-        v.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 3));
-        assert_eq!(v.selection(), Some((29, 31)));
-        assert_eq!(
-            v.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 3)),
-            Action::Copy(29, 31)
-        );
-        assert_eq!(v.selection(), Some((29, 31)), "stays shown");
+        assert_eq!(v.on_mouse(mouse(down, 5, 2)), Action::None);
+        assert_eq!(v.on_mouse(mouse(up, 5, 2)), Action::None);
+        assert_eq!((v.cur, v.selection), (28, None));
+        // A drag selects from the point it started to the one under it, both included, and
+        // copies on release; any key clears the selection.
+        let x = super::super::render::content(v.body_area).x + 1;
+        v.on_mouse(mouse(down, x, 5));
+        v.on_mouse(mouse(drag, x, 3));
+        assert_eq!(v.cur, 29);
+        assert_eq!(v.on_mouse(mouse(up, x, 3)), Action::Copy);
+        assert_eq!(v.selected_text().as_deref(), Some("29\n+30\n+3"));
+        assert!(v.selection.is_some(), "stays shown");
         v.on_key(key(KeyCode::Char('j')));
-        assert_eq!(v.selection(), None);
+        assert_eq!(v.selection, None);
     }
 }

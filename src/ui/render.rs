@@ -10,6 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use super::copy;
 use super::diff_view::Pane;
 use super::inset::{self, Item, VLine};
+use super::select;
 use super::{App, Focus, InsetText, LayoutMode, RemoteState, WtFields, WtRef};
 use crate::diff::FileDiff;
 use crate::graph::{self, LabelKind, Row, RowKind};
@@ -125,7 +126,6 @@ fn paint_rows(
     sel: Option<usize>,
     hover: Option<u16>,
     focused: bool,
-    selection: Option<(usize, usize)>,
 ) {
     for (i, line) in lines.into_iter().enumerate() {
         if i as u16 >= inner.height {
@@ -137,9 +137,7 @@ fn paint_rows(
             ..inner
         };
         let mut p = Paragraph::new(line);
-        if selection.is_some_and(|(lo, hi)| (lo..=hi).contains(&i)) {
-            p = p.style(Style::new().bg(SELECTION));
-        } else if sel == Some(i) {
+        if sel == Some(i) {
             p = p.style(Style::new().bg(if focused { SEL_FOCUSED } else { SEL_UNFOCUSED }));
         } else if hover == Some(row.y) {
             p = p.style(Style::new().bg(HOVER));
@@ -889,7 +887,7 @@ fn draw_worktrees(f: &mut Frame, app: &mut App, area: Rect, wide: bool) {
         .collect();
     app.wt_fields = fields;
     let sel = app.wt.pos.sel.checked_sub(app.wt.pos.offset);
-    paint_rows(f, inner, lines, sel, hover_row(app, Focus::Worktrees), true, None);
+    paint_rows(f, inner, lines, sel, hover_row(app, Focus::Worktrees), true);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1168,33 +1166,7 @@ fn draw_graph(f: &mut Frame, app: &mut App, area: Rect) {
         .take(height)
         .copied()
         .collect();
-    let mut lines: Vec<Line> = visible
-        .into_iter()
-        .map(|l| match l {
-            VLine::Row(r) => graph_line(app, r, now, width),
-            VLine::Inset(r, item) => {
-                // Keep drawing the lanes that pass by, then the inset content.
-                let row = &g.rows[r];
-                let text = app.graph.texts.get(&r);
-                let (col, content) = match (item, text) {
-                    (Item::Subject(k), Some(t)) => {
-                        let line = t.subject.get(k).cloned().unwrap_or_default();
-                        (inset_col(row), vec![Span::raw(line)])
-                    }
-                    (Item::Message(i), Some(InsetText { message: Some(m), .. })) => {
-                        let line = m.get(i).cloned().unwrap_or_default();
-                        let style = Style::new().fg(C_DIM).add_modifier(Modifier::ITALIC);
-                        (inset_col(row), vec![Span::styled(line, style)])
-                    }
-                    _ => (inset_col(row), inset_spans(app, Focus::Graph, r, item)),
-                };
-                let mut spans = cells_spans(&row.below);
-                spans.push(Span::raw(" ".repeat(col.saturating_sub(row.below.len()))));
-                spans.extend(content);
-                Line::from(spans)
-            }
-        })
-        .collect();
+    let mut lines: Vec<Line> = visible.into_iter().map(|l| graph_vline(app, l, now, width)).collect();
     if g.truncated && lines.len() < height {
         lines.push(Line::from(Span::styled(
             format!(" … older history not loaded yet ({} commits shown)", g.commits.len()),
@@ -1203,11 +1175,64 @@ fn draw_graph(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let sel = app.graph.pos.sel.checked_sub(app.graph.pos.offset);
     let off = app.graph.pos.offset;
-    let selection = app
-        .graph_selection
-        .map(|(lo, hi)| (lo.saturating_sub(off), hi.saturating_sub(off)))
-        .filter(|_| app.graph_selection.is_some_and(|(_, hi)| hi >= off));
-    paint_rows(f, inner, lines, sel, hover_row(app, Focus::Graph), true, selection);
+    paint_rows(f, inner, lines, sel, hover_row(app, Focus::Graph), true);
+    // A drag's selection.
+    if let Some(s) = app.graph_selection {
+        for y in 0..height.min(app.graph.lines.len().saturating_sub(off)) {
+            if let (Some(cols), Some(text)) = (s.cols((off + y, 0)), graph_row_text(app, off + y)) {
+                select::paint(f.buffer_mut(), inner, inner.y + y as u16, &text, cols, SELECTION);
+            }
+        }
+    }
+}
+
+/// Graph line `l` as drawn in a panel `width` wide.
+fn graph_vline(app: &App, l: VLine, now: i64, width: usize) -> Line<'static> {
+    match l {
+        VLine::Row(r) => graph_line(app, r, now, width),
+        VLine::Inset(r, item) => {
+            // Keep drawing the lanes that pass by, then the inset content.
+            let row = &app.snap.graph.rows[r];
+            let text = app.graph.texts.get(&r);
+            let content = match (item, text) {
+                (Item::Subject(k), Some(t)) => {
+                    let line = t.subject.get(k).cloned().unwrap_or_default();
+                    vec![Span::raw(line)]
+                }
+                (Item::Message(i), Some(InsetText { message: Some(m), .. })) => {
+                    let line = m.get(i).cloned().unwrap_or_default();
+                    let style = Style::new().fg(C_DIM).add_modifier(Modifier::ITALIC);
+                    vec![Span::styled(line, style)]
+                }
+                _ => inset_spans(app, Focus::Graph, r, item),
+            };
+            let mut spans = cells_spans(&row.below);
+            spans.push(Span::raw(" ".repeat(inset_col(row).saturating_sub(row.below.len()))));
+            spans.extend(content);
+            Line::from(spans)
+        }
+    }
+}
+
+/// Graph line `i` as drawn, without its lanes, for selecting text: rows of a wrapped diff line
+/// also without their blank +/- column, joining the line's first row.
+pub(super) fn graph_row_text(app: &App, i: usize) -> Option<select::RowText> {
+    let l = *app.graph.lines.get(i)?;
+    let row = app.snap.graph.rows.get(l.row())?;
+    let width = content(app.areas.graph).width as usize;
+    let (x0, joins) = match l {
+        VLine::Row(_) => (row.cells.len() + 1, false),
+        // Diff lines are indented two columns (`inset_spans`).
+        VLine::Inset(_, Item::Diff(_, _, k)) => (inset_col(row) + 2 + usize::from(k > 0), k > 0),
+        VLine::Inset(..) => (inset_col(row), false),
+    };
+    let line = graph_vline(app, l, now_secs(), width);
+    let s: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+    Some(select::RowText {
+        text: select::slice_cols(&s, x0, None).to_string(),
+        x0: x0 as isize,
+        joins,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1841,7 +1866,7 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             })
             .collect();
         let sel = d.sel.checked_sub(d.list_offset);
-        paint_rows(f, inner, lines, sel, d.hover, d.pane == Pane::Files, None);
+        paint_rows(f, inner, lines, sel, d.hover, d.pane == Pane::Files);
         body
     } else {
         d.list_area = Rect::default();
@@ -1916,9 +1941,8 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             })
             .collect(),
     };
-    // The cursor line (all its rows) and a drag's selection.
+    // The cursor line (all its rows), then a drag's selection over it.
     let loaded = matches!(d.doc, Some(Ok(_)));
-    let selection = d.selection();
     for (i, line) in lines.into_iter().enumerate().take(inner.height as usize) {
         let row = Rect {
             y: inner.y + i as u16,
@@ -1926,14 +1950,16 @@ fn draw_diff(f: &mut Frame, app: &mut App, area: Rect) {
             ..inner
         };
         let mut p = Paragraph::new(line);
-        if let Some(&(li, _)) = shown.get(i).filter(|_| loaded) {
-            if selection.is_some_and(|(lo, hi)| (lo..=hi).contains(&li)) {
-                p = p.style(Style::new().bg(SELECTION));
-            } else if li == d.cur {
-                p = p.style(Style::new().bg(if focused { SEL_FOCUSED } else { SEL_UNFOCUSED }));
-            }
+        let at = shown.get(i).filter(|_| loaded);
+        if at.is_some_and(|&(li, _)| li == d.cur) {
+            p = p.style(Style::new().bg(if focused { SEL_FOCUSED } else { SEL_UNFOCUSED }));
         }
         f.render_widget(p, row);
+        if let (Some(&(li, k)), Some(sel)) = (at, d.selection)
+            && let (Some(cols), Some(text)) = (sel.cols((li, k)), d.row_text(li, k))
+        {
+            select::paint(f.buffer_mut(), inner, row.y, &text, cols, SELECTION);
+        }
     }
     d.shown = shown;
 }
@@ -2283,7 +2309,7 @@ const HELP: &[(&str, &str)] = &[
     ("Tab", "switch panel"),
     ("v", "stacked / side-by-side layout"),
     ("z  Z", "wrap / cut the diff line under the cursor / all"),
-    ("drag", "select lines and copy them (no lanes, unwrapped)"),
+    ("drag", "select text and copy it (no lanes, unwrapped)"),
     ("a  dbl-click agent", "jump to the worktree's agent in herdr"),
     ("n", "next worktree whose agent is blocked (else done)"),
     ("f", "only active worktrees (changes, busy or done agents)"),
@@ -2321,7 +2347,7 @@ const HELP: &[(&str, &str)] = &[
     ("PgUp PgDn  Space", "scroll diff"),
     ("z  Z", "wrap / cut the cursor line / all lines"),
     ("← →  h l", "scroll cut lines sideways"),
-    ("drag", "select lines and copy them"),
+    ("drag", "select text and copy it"),
     ("F", "graph of this file"),
     ("r", "reload"),
     ("q", "back"),

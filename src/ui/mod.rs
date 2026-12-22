@@ -9,6 +9,7 @@ pub mod copy;
 mod diff_view;
 mod inset;
 mod render;
+mod select;
 mod term;
 
 use std::collections::{HashMap, HashSet};
@@ -255,9 +256,9 @@ struct Click {
 }
 
 /// A left button held down in the graph: a click (toggles on release when it was on the
-/// selected line) or, once it moves to another line, a drag selecting lines.
+/// selected line) or, once it moves to another cell, a drag selecting text.
 struct Drag {
-    anchor: usize,
+    anchor: select::Point,
     moved: bool,
     toggle: bool,
 }
@@ -341,7 +342,7 @@ pub struct App {
     last_click: Option<Click>,
     drag: Option<Drag>,
     /// Graph lines a drag selected (and copied), shown until the next key or click.
-    pub graph_selection: Option<(usize, usize)>,
+    pub graph_selection: Option<select::Selection>,
     /// The mouse pointer's panel and screen row, for the hover highlight (cleared by a key).
     pub hover: Option<(Focus, u16)>,
     /// Whether the last handled message changed anything on screen.
@@ -3248,7 +3249,7 @@ impl App {
         }
         // A drag goes on (and ends) wherever the pointer is.
         match m.kind {
-            MouseEventKind::Drag(MouseButton::Left) if self.drag.is_some() => return self.drag_to(m.row),
+            MouseEventKind::Drag(MouseButton::Left) if self.drag.is_some() => return self.drag_to(m.column, m.row),
             MouseEventKind::Up(MouseButton::Left) => return self.drag_end(),
             _ => {}
         }
@@ -3299,9 +3300,11 @@ impl App {
                         None => self.open_full(f, idx),
                     }
                 } else if f == Focus::Graph {
-                    // Toggled on release, unless the button moves to another line (a drag).
+                    // Toggled on release, unless the button moves (a drag).
+                    let col =
+                        render::graph_row_text(self, idx).map_or(0, |t| t.col_at(m.column.saturating_sub(inner.x)));
                     self.drag = Some(Drag {
-                        anchor: idx,
+                        anchor: select::Point { key: (idx, 0), col },
                         moved: false,
                         toggle: selected,
                     });
@@ -3345,9 +3348,10 @@ impl App {
         }
     }
 
-    /// The button moved to screen row `y` while held in the graph: select from the line it
-    /// went down on to the one under it, scrolling a line when past the top or bottom.
-    fn drag_to(&mut self, y: u16) {
+    /// The button moved to screen position (`x`, `y`) while held in the graph: select text
+    /// from where it went down to the point under it, scrolling a line when past the top or
+    /// bottom.
+    fn drag_to(&mut self, x: u16, y: u16) {
         let inner = render::content(self.areas.graph);
         let n = self.graph.lines.len();
         if n == 0 || inner.height == 0 {
@@ -3355,76 +3359,57 @@ impl App {
         }
         let h = inner.height as usize;
         let pos = &mut self.graph.pos;
-        let idx = if y < inner.y {
+        let (idx, col) = if y < inner.y {
             pos.scroll_by(-1, n, h);
-            pos.offset
+            (pos.offset, Some(0))
         } else if y >= inner.y + inner.height {
             pos.scroll_by(1, n, h);
-            pos.offset + h - 1
+            (pos.offset + h - 1, Some(select::END))
         } else {
-            pos.offset + (y - inner.y) as usize
-        }
-        .min(n - 1);
+            (pos.offset + (y - inner.y) as usize, None)
+        };
+        let (idx, col) = if idx >= n {
+            (n - 1, Some(select::END))
+        } else {
+            (idx, col)
+        };
+        let col =
+            col.unwrap_or_else(|| render::graph_row_text(self, idx).map_or(0, |t| t.col_at(x.saturating_sub(inner.x))));
+        let head = select::Point { key: (idx, 0), col };
         let Some(d) = self.drag.as_mut() else { return };
-        if idx == d.anchor && !d.moved {
+        if head == d.anchor && !d.moved {
             return;
         }
         d.moved = true;
         let anchor = d.anchor;
         self.graph.pos.sel = idx;
         self.graph.pos.follow = false;
-        self.graph_selection = Some((anchor.min(idx), anchor.max(idx)));
+        self.graph_selection = Some(select::Selection { anchor, head });
     }
 
     /// The button came up: copy a drag's lines, or finish a click (toggle the selected line).
     fn drag_end(&mut self) {
         let Some(d) = self.drag.take() else { return };
+        let line = d.anchor.key.0;
         if d.moved {
-            if let Some((lo, hi)) = self.graph_selection {
-                let text: Vec<String> = (lo..=hi).filter_map(|i| self.graph_line_text(i)).collect();
-                if !text.is_empty() {
-                    self.copy_text("selection".into(), text.join("\n"));
-                }
+            if let Some(text) = self.graph_selected_text() {
+                self.copy_text("selection".into(), text);
             }
         } else if d.toggle
-            && self.toggle_at(Focus::Graph, d.anchor)
-            && let Some(c) = self.last_click.as_mut().filter(|c| c.line == d.anchor)
+            && self.toggle_at(Focus::Graph, line)
+            && let Some(c) = self.last_click.as_mut().filter(|c| c.line == line)
         {
-            c.toggled = Some((Focus::Graph, d.anchor));
+            c.toggled = Some((Focus::Graph, line));
         }
     }
 
-    /// The text of graph line `i` for copying, without lanes or wrapping: a commit's short sha
-    /// and subject, a `◌` row's worktree, the message, a file's path, a diff line as is
-    /// (once, however many rows it wraps to).
-    fn graph_line_text(&self, i: usize) -> Option<String> {
-        let f = Focus::Graph;
-        let line = *self.graph.lines.get(i)?;
-        let g = &self.snap.graph;
-        match line {
-            VLine::Row(r) => match g.rows.get(r)?.kind {
-                crate::graph::RowKind::Commit(ci) => {
-                    let c = &g.commits[ci];
-                    Some(format!("{} {}", &c.id[..c.id.len().min(7)], c.subject))
-                }
-                crate::graph::RowKind::Uncommitted(wi) => {
-                    Some(format!("[{}] uncommitted changes", self.snap.worktrees.get(wi)?.name))
-                }
-            },
-            VLine::Inset(r, item) => {
-                let doc = self.row_doc(f, r);
-                let file = |fi: usize| doc.and_then(|e| e.ok()).and_then(|d| d.files.get(fi));
-                match item {
-                    Item::Message(m) => match self.graph.texts.get(&r).and_then(|t| t.message.as_ref()) {
-                        Some(wrapped) => wrapped.get(m).cloned(),
-                        None => doc?.message.get(m).cloned(),
-                    },
-                    Item::File(fi) => Some(file(fi)?.path.clone()),
-                    Item::Diff(fi, li, 0) => file(fi)?.lines.get(li).cloned(),
-                    _ => None,
-                }
-            }
-        }
+    /// The graph text a drag selected, as shown without lanes (a wrapped diff line's rows
+    /// joined back) and without the padding that aligns the author column.
+    fn graph_selected_text(&self) -> Option<String> {
+        let sel = self.graph_selection?;
+        let text = select::text(&sel, |(i, _)| render::graph_row_text(self, i), |(i, _)| (i + 1, 0));
+        let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+        lines.iter().any(|l| !l.is_empty()).then(|| lines.join("\n"))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -3539,10 +3524,10 @@ impl App {
             Action::Close => self.diff = None,
             Action::Reload => self.reload_diff(),
             Action::Wrap(wrap) => self.set_wrap(wrap),
-            Action::Copy(lo, hi) => {
-                let Some(d) = &self.diff else { return };
-                let text = d.body().get(lo..=hi).unwrap_or_default().join("\n");
-                self.copy_text("selection".into(), text);
+            Action::Copy => {
+                if let Some(text) = self.diff.as_ref().and_then(|d| d.selected_text()) {
+                    self.copy_text("selection".into(), text);
+                }
             }
             Action::Help => {
                 self.help = true;
@@ -4216,43 +4201,51 @@ mod tests {
         app.on_key(key_ev('Z'));
         assert_eq!(diff_rows(&app), wrapped);
 
-        // A drag from the commit row to the long line's last row selects those lines; the copy
-        // has each line once, without lanes.
+        // A drag from the commit row's start to the end of the long line's last row copies
+        // the text shown, without lanes, the wrapped line joined back.
         app.areas.graph = Rect::new(0, 0, 60, 30);
-        let first = render::content(app.areas.graph).y;
-        let mouse = |kind, row| MouseEvent {
+        let inner = render::content(app.areas.graph);
+        let first = inner.y;
+        let mouse = |kind, column, row| MouseEvent {
             kind,
-            column: 3,
+            column,
             row,
             modifiers: KeyModifiers::NONE,
         };
         let end = long_at(&app) + wrapped - 3; // the long line's last row
-        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), first));
-        app.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), first + end as u16));
-        assert_eq!(app.graph_selection, Some((0, end)));
-        let text: Vec<String> = (0..=end).filter_map(|i| app.graph_line_text(i)).collect();
-        assert_eq!(
-            text,
-            [
-                format!("{} add notes", "c".repeat(7)),
-                "notes.md".into(),
-                "@@ -0,0 +1,2 @@".into(),
-                long
-            ]
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), inner.x, first));
+        app.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 59, first + end as u16));
+        let text = app.graph_selected_text().unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        assert!(
+            lines[0].starts_with("ccccccc ") && lines[0].ends_with(" add notes"),
+            "{text}"
         );
-        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), first + end as u16));
+        assert!(lines[1].contains("notes.md"), "{text}");
+        assert_eq!(lines[2..], ["@@ -0,0 +1,2 @@", long.trim_end()]);
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 59, first + end as u16));
         assert!(app.drag.is_none());
-        assert_eq!(app.graph_selection, Some((0, end)), "shown until the next key");
+        assert!(app.graph_selection.is_some(), "shown until the next key");
         app.on_key(key_ev('j'));
         assert_eq!(app.graph_selection, None);
+
+        // Within a line: just the characters dragged over.
+        let at = long_at(&app);
+        let x0 = render::graph_row_text(&app, at).unwrap().x0 as u16 + inner.x;
+        let y = first + at as u16;
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x0 + 1, y));
+        app.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), x0 + 9, y));
+        assert_eq!(app.graph_selected_text().as_deref(), Some("word word"));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), x0 + 9, y));
 
         // A click on the selected line toggles it on release, not on press.
         app.set_cursor(Focus::Graph, 0);
         app.focus = Focus::Graph;
         app.last_click = None;
-        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), first));
+        app.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 3, first));
         assert!(app.graph.exp.is_open(&key));
-        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), first));
+        app.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 3, first));
         assert!(!app.graph.exp.is_open(&key));
     }
 
